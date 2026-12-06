@@ -133,6 +133,8 @@ The viewer displays a reproducible spatial preview with at most 500,000 points p
 
 ### Comparison statistics
 
+The [one-page metrics guide](docs/point-cloud-metrics.pdf) explains each statistic and whether higher or lower is better.
+
 The right panel compares the first scan (source) with the second (reference) before and after alignment. It uses up to 50,000 points per cloud from the viewer preview and uses the same source vertices in both poses. The panel shows the sample sizes. Distance values describe the samples and are displayed in millimeters.
 
 - **C2C mean and RMSE** use the Euclidean nearest-reference distance for every sampled source point. [Diaz et al.](https://doi.org/10.1007/978-3-031-43699-4_20)
