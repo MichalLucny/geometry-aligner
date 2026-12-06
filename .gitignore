@@ -1,0 +1,12 @@
+/.venv/
+/.uv-cache/
+/third_party/
+/Scans/
+/build/
+/dist/
+/results/
+/checkpoints/
+/.superpowers/
+*.egg-info/
+__pycache__/
+.pytest_cache/

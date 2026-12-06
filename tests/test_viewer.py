@@ -1,0 +1,316 @@
+import hashlib
+import json
+import sys
+from threading import Event
+from time import monotonic, sleep
+
+import numpy as np
+import pytest
+
+from geometry_aligner.ply import iter_vertex_blocks, write_aligned_ply
+from geometry_aligner.results import read_result
+from test_ply_transform import make_ply
+
+
+@pytest.fixture
+def saved_pair(tmp_path):
+    source, target = tmp_path / "source.ply", tmp_path / "target.ply"
+    xyz = np.array([[0, 0, 0], [np.nan, 0, 0], [1000, 0, 0], [0, 2000, 0]])
+    rgb = np.arange(12, dtype=np.uint8).reshape(4, 3)
+    target_xyz = [[.1, -.2, .3], [.1, .8, .3], [-1.9, -.2, .3]]
+    make_ply(source, xyz, rgb)
+    make_ply(target, target_xyz, rgb[[0, 2, 3]], kind="double")
+    accepted, rejected = tmp_path / "accepted", tmp_path / "rejected"
+    accepted.mkdir()
+    rejected.mkdir()
+    scan_metadata = dict(source_path=str(source), target_path=str(target),
+                         source_m_per_unit=.001, target_m_per_unit=1.)
+    pose = np.array([[0., -1., 0., .1], [1., 0., 0., -.2],
+                     [0., 0., 1., .3], [0., 0., 0., 1.]])
+    input_pose = pose.copy()
+    input_pose[:3, :3] *= .001
+    (accepted / "transform.json").write_text(json.dumps({
+        **scan_metadata, "T_source_m_to_target_m": pose.tolist(),
+        "T_source_input_to_target_input": input_pose.tolist(),
+    }), encoding="utf-8")
+    metrics = dict(source_overlap=1., target_overlap=1., source_support_voxels=3,
+                   target_support_voxels=3, median_m=0., rmse_m=0., cutoff_m=.045)
+    (accepted / "report.json").write_text(json.dumps({
+        **scan_metadata, "status": "accepted", "reasons": [], "before": metrics, "after": metrics,
+    }), encoding="utf-8")
+    (rejected / "report.json").write_text(json.dumps({
+        **scan_metadata, "status": "unverified", "reasons": ["Insufficient overlap"],
+        "before": metrics, "after": None,
+    }), encoding="utf-8")
+    write_aligned_ply(source, accepted / "aligned_source.ply", input_pose, finite_count=3)
+    return accepted, rejected
+
+
+def test_after_view_agrees_with_aligned_export(saved_pair):
+    from geometry_aligner.viewer.model import load_preview
+
+    run = read_result(saved_pair[0])
+    preview = load_preview(run)
+    original = next(iter_vertex_blocks(run.source_path))
+    exported = next(iter_vertex_blocks(run.aligned_source_path))
+    finite_vertices = np.flatnonzero(np.isfinite(original.xyz).all(axis=1))
+    sample_in_export = np.searchsorted(finite_vertices, preview.source.indices)
+    np.testing.assert_array_equal(preview.source.indices, [0, 2, 3])
+    np.testing.assert_array_equal(preview.source.indices, preview.aligned_source.indices)
+    np.testing.assert_array_equal(preview.source.rgb, preview.aligned_source.rgb)
+    np.testing.assert_array_equal(preview.aligned_source.rgb, exported.rgb[sample_in_export])
+    np.testing.assert_allclose(preview.aligned_source.xyz_m,
+                               exported.xyz[sample_in_export] * run.target_m_per_unit)
+    np.testing.assert_allclose(preview.source.xyz_m, [[0, 0, 0], [1, 0, 0], [0, 2, 0]])
+    np.testing.assert_allclose(preview.target.xyz_m, exported.xyz)
+
+
+def test_unverified_view_hides_after(saved_pair, window):
+    window.open_run(saved_pair[1])
+    _wait_for(lambda: window.displayed_result_dir == saved_pair[1])
+    assert "Insufficient overlap" in window.run_status.text()
+    assert "unavailable" in window.after_title.text().lower()
+    assert not window.after_actors
+    assert window.before_actors
+
+
+def test_moved_input_relink_is_read_only(saved_pair, tmp_path):
+    from geometry_aligner.viewer.model import MissingScanError, load_preview
+
+    result = saved_pair[0]
+    run = read_result(result)
+    relocated = run.source_path.rename(tmp_path / "relocated.ply")
+    paths = [relocated, run.target_path, *result.iterdir()]
+    before = [path.read_bytes() for path in paths]
+    with pytest.raises(MissingScanError) as failure:
+        load_preview(run)
+    assert failure.value.scan == "source"
+    assert failure.value.path == run.source_path
+    preview = load_preview(run, source_override=relocated)
+    assert preview.source.path == relocated
+    assert "identity could not be verified" in " ".join(preview.warnings)
+    assert read_result(result).source_path == run.source_path
+    assert not run.source_path.exists()
+    assert [path.read_bytes() for path in paths] == before
+
+
+@pytest.mark.parametrize("role", ["source", "target"])
+@pytest.mark.parametrize("relink", [False, True])
+def test_preview_rejects_same_size_scan_with_different_content(saved_pair, tmp_path, role, relink):
+    from geometry_aligner.viewer.model import ScanPreviewError, load_preview
+
+    result = saved_pair[0]
+    original = read_result(result)
+    report_path = result / "report.json"
+    report = original.report
+    report["scan_sha256"] = {
+        "source": hashlib.sha256(original.source_path.read_bytes()).hexdigest(),
+        "target": hashlib.sha256(original.target_path.read_bytes()).hexdigest(),
+    }
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    run = read_result(result)
+    path = getattr(run, f"{role}_path")
+    overrides = {}
+    if relink:
+        path = path.rename(tmp_path / "renamed.ply")
+        overrides[f"{role}_override"] = path
+        assert load_preview(run, **overrides).aligned_source is not None
+    data = path.read_bytes()
+    path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    with pytest.raises(ScanPreviewError, match="does not match"):
+        load_preview(run, **overrides)
+
+
+def test_legacy_relink_checks_stored_finite_count(saved_pair, tmp_path):
+    from geometry_aligner.viewer.model import ScanPreviewError, load_preview
+
+    result = saved_pair[0]
+    report_path = result / "report.json"
+    report = read_result(result).report
+    report["counts"] = {"source_input": 4, "source_finite": 3}
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    replacement = tmp_path / "replacement.ply"
+    make_ply(replacement, np.zeros((4, 3)), np.zeros((4, 3)))
+    with pytest.raises(ScanPreviewError, match="finite vertex count"):
+        load_preview(read_result(result), source_override=replacement)
+
+
+def test_preview_respects_cap_with_stable_indices(saved_pair):
+    from geometry_aligner.viewer.model import load_preview
+
+    run = read_result(saved_pair[0])
+    # More than one PLY block, with the sparse region at the end of the file.
+    xyz = np.zeros((270_000, 3))
+    xyz[-100:, 0] = 100_000
+    rgb = np.random.default_rng(42).integers(0, 256, size=xyz.shape, dtype=np.uint8)
+    make_ply(run.source_path, xyz, rgb)
+    first = load_preview(run, max_points_per_cloud=8)
+    second = load_preview(run, max_points_per_cloud=8)
+    assert len(first.source.indices) == 8
+    assert len(first.target.indices) <= 8
+    assert first.source.xyz_m[:, 0].max() > 80
+    np.testing.assert_array_equal(first.source.indices, second.source.indices)
+    np.testing.assert_array_equal(first.source.rgb, rgb[first.source.indices])
+    np.testing.assert_array_equal(first.source.indices, first.aligned_source.indices)
+
+
+@pytest.fixture
+def window(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    pytest.importorskip("pyvistaqt")
+    from geometry_aligner.viewer.window import ComparisonWindow
+
+    app = widgets.QApplication.instance() or widgets.QApplication([])
+    window = ComparisonWindow(off_screen=True)
+    yield window
+    window.close()
+    app.processEvents()
+
+
+def _wait_for(condition):
+    from PySide6.QtWidgets import QApplication
+
+    deadline = monotonic() + 10
+    while not condition():
+        assert monotonic() < deadline, "timed out waiting for the viewer"
+        QApplication.processEvents()
+        sleep(.01)
+
+
+def test_stale_viewer_load_is_ignored(saved_pair, window, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    from geometry_aligner.viewer import window as viewer
+
+    accepted, rejected = saved_pair
+    load_preview = viewer.load_preview
+    first_started, release_first = Event(), Event()
+
+    def finish_first_last(run, **overrides):
+        if run.result_dir == accepted:
+            first_started.set()
+            assert release_first.wait(10)
+        return load_preview(run, **overrides)
+
+    monkeypatch.setattr(viewer, "load_preview", finish_first_last)
+    window.open_run(accepted)
+    try:
+        assert first_started.wait(10)
+        window.open_run(rejected)
+        _wait_for(lambda: window.displayed_result_dir == rejected)
+    finally:
+        release_first.set()
+    assert window.load_pool.waitForDone(10_000)
+    QApplication.processEvents()
+    assert window.displayed_result_dir == rejected
+    assert not window.after_actors
+
+
+def test_linked_views_share_camera_target_and_display_controls(saved_pair, window):
+    accepted = saved_pair[0]
+    window.open_run(accepted)
+    _wait_for(lambda: window.displayed_result_dir == accepted)
+    before, after = window.plotter.renderers
+    assert before.camera is after.camera
+    before.camera.Azimuth(20)
+    before.camera.Zoom(1.3)
+    before.camera.focal_point = (.3, .2, .1)
+    assert after.camera.focal_point == (.3, .2, .1)
+    target = window.before_actors["target"]
+    after_target = window.after_actors["target"]
+    target.mapper.update()
+    after_target.mapper.update()
+    np.testing.assert_array_equal(target.mapper.dataset.points, after_target.mapper.dataset.points)
+    window.reset_button.click()
+    np.testing.assert_allclose(after.camera.focal_point, target.mapper.dataset.center)
+    window.point_size.setValue(5)
+    window.source_visible.click()
+    window.target_visible.click()
+    window.original_rgb.click()
+    for actors in (window.before_actors, window.after_actors):
+        for actor in actors.values():
+            assert actor.prop.point_size == 5
+            assert not actor.visibility
+            assert actor.mapper.scalar_visibility
+
+
+def test_alignment_dialog_selects_paths_and_avoids_existing_results(saved_pair, window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+    from geometry_aligner.viewer.alignment import AlignmentDialog
+
+    run = read_result(saved_pair[0])
+    checkpoint = tmp_path / "weights.tar"
+    checkpoint.touch()
+    monkeypatch.setenv("GEOMETRY_ALIGNER_GEDI_CHECKPOINT", str(checkpoint))
+    parent = tmp_path / "My Results"
+    parent.mkdir()
+    (parent / "source-to-target").mkdir()
+    selected = iter([run.source_path, run.target_path])
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(next(selected)), ""))
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(parent))
+
+    dialog = AlignmentDialog(window)
+    dialog.source_browse.click()
+    dialog.target_browse.click()
+    dialog.destination_browse.click()
+    dialog.name_field.setText("source-to-target")
+    dialog.accept()
+    assert dialog.request is None
+    assert "already exists" in dialog.error_label.text()
+    dialog.name_field.clear()
+    dialog.accept()
+
+    assert dialog.request.source == run.source_path
+    assert dialog.request.target == run.target_path
+    assert dialog.request.output_dir == parent / "source-to-target-2"
+    assert dialog.request.checkpoint == checkpoint
+    args = dialog.request.arguments()
+    assert args[:2] == ["-m", "geometry_aligner"]
+    assert args[args.index("--output-dir") + 1] == str(dialog.request.output_dir)
+    assert "--source-unit" not in args and "--target-unit" not in args
+    assert not dialog.request.output_dir.exists()
+
+
+@pytest.mark.parametrize("exit_code", [0, 2, 1])
+def test_align_button_runs_background_process_and_opens_result(
+    saved_pair, window, tmp_path, monkeypatch, exit_code,
+):
+    from geometry_aligner.viewer import window as viewer
+    from geometry_aligner.viewer.alignment import AlignmentRequest
+
+    accepted, unverified = saved_pair
+    source_result = unverified if exit_code == 2 else accepted
+    run = read_result(source_result)
+    output = tmp_path / "New result folder"
+    request = AlignmentRequest(run.source_path, run.target_path, output, tmp_path / "weights.tar")
+
+    class ChosenPaths:
+        def __init__(self, parent):
+            self.request = request
+
+        def exec(self):
+            return 1
+
+    monkeypatch.setattr(viewer, "AlignmentDialog", ChosenPaths)
+    if exit_code == 1:
+        code = 'import sys; sys.stderr.write("Invalid scan header\\n"); sys.exit(1)'
+    else:
+        code = 'import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2]); sys.exit(int(sys.argv[3]))'
+    monkeypatch.setattr(AlignmentRequest, "arguments", lambda self: [
+        "-c", code, str(source_result), str(output), str(exit_code),
+    ])
+    window.alignment_process.setProgram(sys.executable)
+
+    window.align_button.click()
+    assert not window.align_button.isEnabled()
+    assert "Aligning" in window.run_status.text()
+    _wait_for(window.align_button.isEnabled)
+
+    if exit_code == 1:
+        assert "Invalid scan header" in window.run_status.text()
+        assert window.displayed_result_dir is None
+        assert not output.exists()
+    else:
+        _wait_for(lambda: window.displayed_result_dir == output)
+        assert window.before_actors
+        assert bool(window.after_actors) == (exit_code == 0)
