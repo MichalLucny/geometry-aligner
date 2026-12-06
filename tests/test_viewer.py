@@ -72,6 +72,24 @@ def test_unverified_view_hides_after(saved_pair, window):
     assert "unavailable" in window.after_title.text().lower()
     assert not window.after_actors
     assert window.before_actors
+    values = window.stats_panel.values
+    _wait_for(lambda: values["fscore", "before"].text() == "0.0%")
+    assert values["fscore", "after"].text() == "—"
+    assert "unavailable" in window.stats_panel.status.text()
+
+
+def test_comparison_stats_populate_and_follow_fscore_cutoff(saved_pair, window):
+    window.open_run(saved_pair[0])
+    panel = window.stats_panel
+    values = panel.values
+    _wait_for(lambda: values["fscore", "after"].text() == "100.0%")
+    assert panel.cutoff.value() == 45.
+    assert values["c2c_mean_m", "after"].text() == "0.000"
+    assert values["fscore", "before"].text() == "0.0%"
+    assert values["pointssim_geometry", "after"].text() == "1.000"
+    panel.cutoff.setValue(500.)
+    assert values["fscore", "before"].text() == "33.3%"
+    assert values["fscore", "after"].text() == "100.0%"
 
 
 def test_moved_input_relink_is_read_only(saved_pair, tmp_path):
@@ -178,32 +196,35 @@ def _wait_for(condition):
         sleep(.01)
 
 
-def test_stale_viewer_load_is_ignored(saved_pair, window, monkeypatch):
+@pytest.mark.parametrize("stage", ["load_preview", "compare_preview"])
+def test_stale_viewer_worker_is_ignored(saved_pair, window, monkeypatch, stage):
     from PySide6.QtWidgets import QApplication
     from geometry_aligner.viewer import window as viewer
 
     accepted, rejected = saved_pair
-    load_preview = viewer.load_preview
+    work = getattr(viewer, stage)
     first_started, release_first = Event(), Event()
 
-    def finish_first_last(run, **overrides):
+    def finish_first_last(input_data, **kwargs):
+        run = input_data if stage == "load_preview" else input_data.run
         if run.result_dir == accepted:
             first_started.set()
             assert release_first.wait(10)
-        return load_preview(run, **overrides)
+        return work(input_data, **kwargs)
 
-    monkeypatch.setattr(viewer, "load_preview", finish_first_last)
+    monkeypatch.setattr(viewer, stage, finish_first_last)
     window.open_run(accepted)
     try:
-        assert first_started.wait(10)
+        _wait_for(first_started.is_set)
         window.open_run(rejected)
-        _wait_for(lambda: window.displayed_result_dir == rejected)
+        _wait_for(lambda: window.stats_panel.cutoff.isEnabled())
     finally:
         release_first.set()
     assert window.load_pool.waitForDone(10_000)
     QApplication.processEvents()
     assert window.displayed_result_dir == rejected
     assert not window.after_actors
+    assert window.stats_panel.values["fscore", "after"].text() == "—"
 
 
 def test_linked_views_share_camera_target_and_display_controls(saved_pair, window):

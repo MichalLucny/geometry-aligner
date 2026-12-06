@@ -14,6 +14,8 @@ from pyvistaqt import QtInteractor
 from ..results import SavedRun, read_result
 from .alignment import AlignmentDialog, AlignmentRequest
 from .model import CloudSample, ComparisonPreview, ScanPreviewError, load_preview
+from .statistics import ComparisonStatistics, compare_preview
+from .stats_panel import ComparisonStatsPanel
 
 
 _CLOUD_COLORS = {"source": "#f0ac62", "target": "#63c9e8"}
@@ -22,7 +24,7 @@ QMainWindow, QDialog { background: #19212c; }
 QLabel, QCheckBox { color: #e8eef5; }
 QLabel[muted="true"] { color: #b5c3d2; }
 QLabel[heading="true"] { font-size: 15px; font-weight: 600; }
-QPushButton, QSpinBox, QLineEdit {
+QPushButton, QSpinBox, QDoubleSpinBox, QLineEdit {
     background: #263547; color: #e8eef5; border: 1px solid #4a6078;
     border-radius: 4px; padding: 5px 9px;
 }
@@ -30,6 +32,7 @@ QPushButton:hover { background: #354a61; }
 QPushButton:disabled { color: #8290a1; }
 QPushButton[primary="true"] { background: #175674; border-color: #428aa7; }
 QPushButton[primary="true"]:hover { background: #216c8d; }
+QFrame#comparisonStats { background: #202b39; border: 1px solid #405065; border-radius: 4px; }
 """
 
 
@@ -55,6 +58,27 @@ class _LoadRun(QRunnable):
         self.signals.finished.emit(self.request, run, outcome)
 
 
+class _StatisticsSignals(QObject):
+    finished = Signal(int, object, float)
+
+
+class _CalculateStatistics(QRunnable):
+    def __init__(self, request: int, preview: ComparisonPreview):
+        super().__init__()
+        self.request = request
+        self.preview = preview
+        self.signals = _StatisticsSignals()
+
+    def run(self) -> None:
+        metrics = self.preview.run.report["after"] or self.preview.run.report["before"]
+        cutoff_m = metrics["cutoff_m"] if metrics is not None else .045
+        try:
+            result = compare_preview(self.preview)
+        except (ValueError, FloatingPointError, MemoryError) as error:
+            result = error
+        self.signals.finished.emit(self.request, result, cutoff_m)
+
+
 def _label(text: str = "", *, muted: bool = False, heading: bool = False) -> QLabel:
     label = QLabel(text)
     label.setTextFormat(Qt.TextFormat.PlainText)
@@ -71,7 +95,7 @@ def _metric_text(metrics: dict | None) -> str:
     median_text = "—" if median is None else f"{median:.4g} m"
     return (
         f"Overlap  S→T {metrics['source_overlap']:.1%}   T→S {metrics['target_overlap']:.1%}\n"
-        f"RMSE {rmse_text}   Median {median_text}   Cutoff {metrics['cutoff_m']:.4g} m"
+        f"Inlier RMSE {rmse_text}   Median {median_text}   Cutoff {metrics['cutoff_m']:.4g} m"
     )
 
 
@@ -151,8 +175,16 @@ class ComparisonWindow(QMainWindow):
         self.after_title = _label("After alignment", heading=True)
         self.before_metrics = _label(muted=True)
         self.after_metrics = _label(muted=True)
+        self.before_metrics.setWordWrap(True)
+        self.after_metrics.setWordWrap(True)
+        review = QHBoxLayout()
+        layout.addLayout(review, 1)
+        viewports = QVBoxLayout()
+        review.addLayout(viewports, 1)
+        self.stats_panel = ComparisonStatsPanel()
+        review.addWidget(self.stats_panel)
         comparisons = QHBoxLayout()
-        layout.addLayout(comparisons)
+        viewports.addLayout(comparisons)
         for title, metrics in ((self.before_title, self.before_metrics),
                                (self.after_title, self.after_metrics)):
             panel = QVBoxLayout()
@@ -165,9 +197,9 @@ class ComparisonWindow(QMainWindow):
                                     auto_update=False, border=True, border_color="#405065")
         self.plotter.set_background("#0e141d", all_renderers=True)
         self.plotter.link_views()
-        layout.addWidget(self.plotter.interactor, 1)
-        layout.addWidget(_label("Drag to orbit   ·   Middle-drag to pan   ·   Scroll to zoom",
-                                muted=True))
+        viewports.addWidget(self.plotter.interactor, 1)
+        viewports.addWidget(_label("Drag to orbit   ·   Middle-drag to pan   ·   Scroll to zoom",
+                                   muted=True))
 
     def _choose_alignment(self) -> None:
         dialog = AlignmentDialog(self)
@@ -239,6 +271,7 @@ class ComparisonWindow(QMainWindow):
         self.scan_details.clear()
         self.before_metrics.clear()
         self.after_metrics.clear()
+        self.stats_panel.reset()
         self.after_title.setText("After alignment")
         self.reset_button.setEnabled(False)
         self.before_actors.clear()
@@ -278,6 +311,21 @@ class ComparisonWindow(QMainWindow):
                 self.relink_button.show()
             return
         self._display_preview(outcome)
+        self.stats_panel.reset("Calculating comparison statistics…")
+        worker = _CalculateStatistics(request, outcome)
+        worker.signals.finished.connect(self._finish_statistics, Qt.ConnectionType.QueuedConnection)
+        self.load_pool.start(worker)
+
+    @Slot(int, object, float)
+    def _finish_statistics(
+        self, request: int, result: ComparisonStatistics | Exception, cutoff_m: float,
+    ) -> None:
+        if request != self._request:
+            return
+        if isinstance(result, Exception):
+            self.stats_panel.reset(f"Statistics unavailable. {result}")
+        else:
+            self.stats_panel.show_statistics(result, cutoff_m)
 
     def _display_preview(self, preview: ComparisonPreview) -> None:
         scan_details = (

@@ -1,0 +1,74 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from geometry_aligner.viewer.model import CloudSample, ComparisonPreview
+
+
+def _cloud(xs, grays=None):
+    xyz = np.column_stack((xs, np.zeros((len(xs), 2))))
+    gray = np.zeros(len(xs), dtype=np.uint8) if grays is None else grays
+    rgb = np.repeat(np.asarray(gray)[:, None], 3, axis=1)
+    return CloudSample(Path("test.ply"), np.arange(len(xs)), xyz, rgb)
+
+
+def test_directed_c2c_and_fscore_and_symmetric_hausdorff():
+    from geometry_aligner.viewer.statistics import compare_preview
+
+    preview = ComparisonPreview(None, _cloud([0., 2.]), _cloud([0., 3., 6.]), None)
+    stats = compare_preview(preview).before
+    assert stats.c2c_mean_m == pytest.approx(.5)
+    assert stats.c2c_rmse_m == pytest.approx(np.sqrt(.5))
+    assert stats.hausdorff_m == 4.
+    assert stats.hausdorff_96_m == 4.
+    assert stats.pointssim_geometry is None
+    assert stats.fscore(1.) == pytest.approx((.5, 1 / 3, .4))
+    assert stats.fscore(1.01) == pytest.approx((1., 2 / 3, .8))
+    assert stats.fscore(0.) == (0., 0., 0.)
+
+
+def test_hausdorff_96_uses_nearest_rank_per_direction():
+    from geometry_aligner.viewer.statistics import compare_preview
+
+    source = _cloud(np.arange(100))
+    target = _cloud([*np.arange(96), 100, 101, 102, 150])
+    stats = compare_preview(ComparisonPreview(None, source, target, None)).before
+    assert stats.hausdorff_m == 51.
+    assert stats.hausdorff_96_m == 0.
+
+
+def test_pointssim_variance_and_directional_pooling():
+    from geometry_aligner.viewer.statistics import compare_preview
+
+    source = _cloud([0., 2., 6.], [0, 60, 120])
+    target = _cloud([0., 2., 4.], [0, 30, 60])
+    result = compare_preview(ComparisonPreview(None, source, target, None))
+    assert result.neighbors == 3
+    # Geometry variances are [8, 2, 2] and [2, 0, 2].
+    assert result.before.pointssim_geometry == pytest.approx(5 / 12)
+    # Each neighborhood contains all three colors. Halving luminance quarters variance.
+    assert result.before.pointssim_luminance == pytest.approx(.25)
+
+
+def test_sample_cap_reuses_before_and_after_vertices():
+    from geometry_aligner.viewer.statistics import compare_preview
+
+    target = _cloud(np.arange(20))
+    source = _cloud(np.arange(20) + 100)
+    preview = ComparisonPreview(None, source, target, target)
+    result = compare_preview(preview, max_points=5)
+    assert (result.source_count, result.target_count, result.neighbors) == (5, 5, 5)
+    assert result.before.fscore(1.) == (0., 0., 0.)
+    assert result.after.hausdorff_m == 0.
+    assert result.after.fscore(1.) == (1., 1., 1.)
+    assert result.after.pointssim_geometry == pytest.approx(1.)
+    assert result.after.pointssim_luminance == pytest.approx(1.)
+
+
+def test_empty_cloud_has_no_stats():
+    from geometry_aligner.viewer.statistics import compare_preview
+
+    result = compare_preview(ComparisonPreview(None, _cloud([]), _cloud([1.]), None))
+    assert result.before is None
+    assert result.after is None

@@ -1,0 +1,129 @@
+"""Before-and-after comparison statistics for the desktop viewer."""
+
+from PySide6.QtCore import QLocale, Qt, Slot
+from PySide6.QtWidgets import QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout
+
+from .statistics import ComparisonStatistics
+
+
+_METRICS = (
+    ("c2c_mean_m", "C2C mean (mm)",
+     "Mean distance from each source point to its nearest reference point."),
+    ("c2c_rmse_m", "C2C RMSE (mm)",
+     "Root-mean-square source-to-reference distance across all sampled points."),
+    ("pointssim_geometry", "PointSSIM geometry",
+     "Symmetric similarity of local neighbor-distance variance, from 0 to 1."),
+    ("pointssim_luminance", "PointSSIM luminance",
+     "Symmetric similarity of local luminance variance, from 0 to 1."),
+    ("fscore", "F-score", "Harmonic mean of precision and recall at the selected cutoff."),
+    ("precision", "Precision", "Fraction of source points strictly within the cutoff of the reference."),
+    ("recall", "Recall", "Fraction of reference points strictly within the cutoff of the source."),
+    ("hausdorff_m", "Hausdorff (mm)", "Maximum nearest-neighbor distance over both directions."),
+    ("hausdorff_96_m", "Hausdorff 96% (mm)",
+     "Larger of the two directed 96th-percentile distances, using nearest rank."),
+)
+
+
+class ComparisonStatsPanel(QFrame):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("comparisonStats")
+        self.setMinimumWidth(284)
+        self._stats: ComparisonStatistics | None = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        title = QLabel("Comparison statistics")
+        title.setProperty("heading", True)
+        layout.addWidget(title)
+        self.status = QLabel()
+        self.status.setProperty("muted", True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        cutoff_row = QHBoxLayout()
+        cutoff_label = QLabel("F-score cutoff")
+        cutoff_row.addWidget(cutoff_label)
+        cutoff_row.addStretch()
+        self.cutoff = QDoubleSpinBox()
+        self.cutoff.setLocale(QLocale.c())
+        self.cutoff.setDecimals(3)
+        self.cutoff.setRange(0., 1e9)
+        self.cutoff.setSuffix(" mm")
+        self.cutoff.setSingleStep(1.)
+        self.cutoff.setKeyboardTracking(False)
+        self.cutoff.setToolTip("Counts distances strictly below this threshold. Starts at the run's evaluation cutoff.")
+        cutoff_label.setBuddy(self.cutoff)
+        cutoff_row.addWidget(self.cutoff)
+        layout.addLayout(cutoff_row)
+
+        table = QGridLayout()
+        table.setHorizontalSpacing(12)
+        table.setVerticalSpacing(7)
+        table.setColumnStretch(0, 1)
+        self.values: dict[tuple[str, str], QLabel] = {}
+        for column, stage in enumerate(("before", "after"), start=1):
+            table.setColumnMinimumWidth(column, 60)
+            heading = QLabel(stage.capitalize())
+            heading.setProperty("muted", True)
+            table.addWidget(heading, 0, column, Qt.AlignmentFlag.AlignRight)
+        for row, (key, name, description) in enumerate(_METRICS, start=1):
+            label = QLabel(name)
+            label.setToolTip(description)
+            table.addWidget(label, row, 0)
+            for column, stage in enumerate(("before", "after"), start=1):
+                value = QLabel("—")
+                value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                value.setToolTip(description)
+                value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                self.values[key, stage] = value
+                table.addWidget(value, row, column)
+        layout.addLayout(table)
+        layout.addStretch()
+        self.cutoff.valueChanged.connect(self._update_fscore)
+        self.reset()
+
+    def reset(self, message: str = "Open a result to compare the source and reference.") -> None:
+        self._stats = None
+        self.status.setText(message)
+        self.cutoff.setEnabled(False)
+        self.cutoff.setValue(45.)
+        for value in self.values.values():
+            value.setText("—")
+
+    def show_statistics(self, stats: ComparisonStatistics, initial_cutoff_m: float) -> None:
+        self._stats = stats
+        summary = f"Sampled points   {stats.source_count:,} source · {stats.target_count:,} reference"
+        if stats.before is None:
+            self.status.setText(f"{summary}\nBoth clouds need finite points.")
+            return
+        summary += f"\nPointSSIM neighborhood   {stats.neighbors} points"
+        if stats.after is None:
+            summary += "\nAfter alignment unavailable"
+        self.status.setText(summary)
+        self.cutoff.setValue(initial_cutoff_m * 1000)
+        self.cutoff.setEnabled(True)
+        for stage, pose in (("before", stats.before), ("after", stats.after)):
+            if pose is None:
+                continue
+            for key, _, _ in _METRICS:
+                if key in {"fscore", "precision", "recall"}:
+                    continue
+                value = getattr(pose, key)
+                if value is not None:
+                    display = value * 1000 if key.endswith("_m") else value
+                    self.values[key, stage].setText(f"{display:.3f}")
+        self._update_fscore()
+
+    @Slot()
+    def _update_fscore(self) -> None:
+        if self._stats is None:
+            return
+        cutoff_m = self.cutoff.value() / 1000
+        for stage, pose in (("before", self._stats.before), ("after", self._stats.after)):
+            if pose is not None:
+                for key, value in zip(("precision", "recall", "fscore"), pose.fscore(cutoff_m)):
+                    self.values[key, stage].setText(f"{value:.1%}")

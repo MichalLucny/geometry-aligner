@@ -131,6 +131,15 @@ To review an existing run, click **Open result folder…** and choose the folder
 
 The viewer displays a reproducible spatial preview with at most 500,000 points per cloud. It reuses the same source vertices on both sides. Unverified runs show their diagnostic and the before view when the scans are available. If a scan has moved, use **Locate source scan…** or **Locate target scan…** to relink it for the current review. The viewer checks the SHA-256 of both scans against the saved report, including relinked files. A renamed file with identical content works. For older reports, the viewer checks any stored vertex counts and displays a warning when a relink cannot be verified by content.
 
+### Comparison statistics
+
+The right panel compares the first scan (source) with the second (reference) before and after alignment. It uses up to 50,000 points per cloud from the viewer preview and uses the same source vertices in both poses. The panel shows the sample sizes. Distance values describe the samples and are displayed in millimeters.
+
+- **C2C mean and RMSE** use the Euclidean nearest-reference distance for every sampled source point. [Diaz et al.](https://doi.org/10.1007/978-3-031-43699-4_20)
+- **PointSSIM** reports separate symmetric scores for geometry and luminance on a 0–1 scale. It uses sample variance, mean pooling and neighborhoods of 12 points including the center, reduced for small scans. Geometry uses the distances to the other neighbors. Luminance uses rounded, 8-bit BT.709 values from the original RGB. [Alexiou and Ebrahimi](https://doi.org/10.1109/ICMEW46912.2020.9106005) · [Reference implementation](https://github.com/mmspg/pointssim)
+- **F-score** is the harmonic mean of source-to-reference precision and reference-to-source recall. Both count distances strictly below the editable cutoff. The cutoff starts at the saved run's evaluation threshold and applies to both poses. [Tanks and Temples](https://www.tanksandtemples.org/tutorial/)
+- **Hausdorff** uses the larger of the two directed maximum distances. **Hausdorff 96%** uses the larger of the two directed 96th percentiles, computed by nearest rank. [Javaheri et al.](https://arxiv.org/abs/2003.13669)
+
 ## Reproduce the development validation
 
 From the project directory, set the checkpoint and run the validation with the native Windows environment.
