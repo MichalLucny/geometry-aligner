@@ -14,11 +14,13 @@ from pyvistaqt import QtInteractor
 from ..results import SavedRun, read_result
 from .alignment import AlignmentDialog, AlignmentRequest
 from .model import CloudSample, ComparisonPreview, ScanPreviewError, load_preview
-from .statistics import ComparisonStatistics, compare_preview
+from .statistics import ComparisonStatistics, MetricROI, compare_preview
 from .stats_panel import ComparisonStatsPanel
 
 
 _CLOUD_COLORS = {"source": "#f0ac62", "target": "#63c9e8"}
+_ROI_COLOR = "#e1c2ff"
+_ROI_ACTOR = "metric-roi"
 _STYLE = """
 QMainWindow, QDialog { background: #19212c; }
 QLabel, QCheckBox { color: #e8eef5; }
@@ -59,24 +61,23 @@ class _LoadRun(QRunnable):
 
 
 class _StatisticsSignals(QObject):
-    finished = Signal(int, object, float)
+    finished = Signal(int, object)
 
 
 class _CalculateStatistics(QRunnable):
-    def __init__(self, request: int, preview: ComparisonPreview):
+    def __init__(self, request: int, preview: ComparisonPreview, roi: MetricROI | None):
         super().__init__()
         self.request = request
         self.preview = preview
+        self.roi = roi
         self.signals = _StatisticsSignals()
 
     def run(self) -> None:
-        metrics = self.preview.run.report["after"] or self.preview.run.report["before"]
-        cutoff_m = metrics["cutoff_m"] if metrics is not None else .045
         try:
-            result = compare_preview(self.preview)
+            result = compare_preview(self.preview, roi=self.roi)
         except (ValueError, FloatingPointError, MemoryError) as error:
             result = error
-        self.signals.finished.emit(self.request, result, cutoff_m)
+        self.signals.finished.emit(self.request, result)
 
 
 def _label(text: str = "", *, muted: bool = False, heading: bool = False) -> QLabel:
@@ -94,7 +95,7 @@ def _metric_text(metrics: dict | None) -> str:
     rmse_text = "—" if rmse is None else f"{rmse:.4g} m"
     median_text = "—" if median is None else f"{median:.4g} m"
     return (
-        f"Overlap  S→T {metrics['source_overlap']:.1%}   T→S {metrics['target_overlap']:.1%}\n"
+        f"Registration overlap  S→T {metrics['source_overlap']:.1%}   T→S {metrics['target_overlap']:.1%}\n"
         f"Inlier RMSE {rmse_text}   Median {median_text}   Cutoff {metrics['cutoff_m']:.4g} m"
     )
 
@@ -109,6 +110,9 @@ class ComparisonWindow(QMainWindow):
         self._path: Path | None = None
         self._overrides: dict[str, Path] = {}
         self._missing_scan: ScanPreviewError | None = None
+        self._preview: ComparisonPreview | None = None
+        self._roi: MetricROI | None = None
+        self._roi_widget = None
         self.displayed_result_dir: Path | None = None
         self._alignment_output: Path | None = None
         self._close_after_alignment = False
@@ -133,6 +137,10 @@ class ComparisonWindow(QMainWindow):
         self.align_button.setProperty("primary", True)
         self.align_button.clicked.connect(self._choose_alignment)
         toolbar.addWidget(self.align_button)
+        self.rerun_button = QPushButton("Rerun alignment…")
+        self.rerun_button.setEnabled(False)
+        self.rerun_button.clicked.connect(self._choose_rerun)
+        toolbar.addWidget(self.rerun_button)
         self.open_button = QPushButton("Open result folder…")
         self.open_button.clicked.connect(self._choose_run)
         toolbar.addWidget(self.open_button)
@@ -182,6 +190,12 @@ class ComparisonWindow(QMainWindow):
         viewports = QVBoxLayout()
         review.addLayout(viewports, 1)
         self.stats_panel = ComparisonStatsPanel()
+        controls = self.stats_panel.roi_controls
+        controls.edit_requested.connect(self._edit_roi)
+        controls.draft_changed.connect(self._place_roi_widget)
+        controls.applied.connect(self._apply_roi)
+        controls.canceled.connect(self._cancel_roi_edit)
+        controls.cleared.connect(lambda: self._apply_roi(None))
         review.addWidget(self.stats_panel)
         comparisons = QHBoxLayout()
         viewports.addLayout(comparisons)
@@ -202,7 +216,13 @@ class ComparisonWindow(QMainWindow):
                                    muted=True))
 
     def _choose_alignment(self) -> None:
-        dialog = AlignmentDialog(self)
+        self._show_alignment_dialog(AlignmentDialog(self))
+
+    def _choose_rerun(self) -> None:
+        if self._preview is not None:
+            self._show_alignment_dialog(AlignmentDialog(self, previous=self._preview))
+
+    def _show_alignment_dialog(self, dialog: AlignmentDialog) -> None:
         if dialog.exec() and dialog.request is not None:
             self._start_alignment(dialog.request)
 
@@ -265,6 +285,11 @@ class ComparisonWindow(QMainWindow):
     def _clear_preview(self) -> None:
         self._request += 1
         self.load_pool.clear()
+        self._preview = None
+        self._roi = None
+        self._close_roi_editor()
+        self.rerun_button.setEnabled(False)
+        self.stats_panel.roi_controls.setEnabled(False)
         self.displayed_result_dir = None
         self._missing_scan = None
         self.relink_button.hide()
@@ -311,21 +336,98 @@ class ComparisonWindow(QMainWindow):
                 self.relink_button.show()
             return
         self._display_preview(outcome)
-        self.stats_panel.reset("Calculating comparison statistics…")
-        worker = _CalculateStatistics(request, outcome)
+        self._preview = outcome
+        self.rerun_button.setEnabled(True)
+        self.stats_panel.roi_controls.setEnabled(bool(self.before_actors.get("target")))
+        metrics = outcome.run.report["after"] or outcome.run.report["before"]
+        self._calculate_statistics(cutoff_m=metrics["cutoff_m"] if metrics else .045)
+
+    def _calculate_statistics(self, *, cutoff_m: float | None = None) -> None:
+        if self._preview is None:
+            return
+        self._request += 1
+        self.load_pool.clear()
+        message = "Calculating ROI statistics…" if self._roi is not None else "Calculating comparison statistics…"
+        self.stats_panel.reset(message, cutoff_m=cutoff_m)
+        worker = _CalculateStatistics(self._request, self._preview, self._roi)
         worker.signals.finished.connect(self._finish_statistics, Qt.ConnectionType.QueuedConnection)
         self.load_pool.start(worker)
 
-    @Slot(int, object, float)
-    def _finish_statistics(
-        self, request: int, result: ComparisonStatistics | Exception, cutoff_m: float,
-    ) -> None:
+    @Slot(int, object)
+    def _finish_statistics(self, request: int, result: ComparisonStatistics | Exception) -> None:
         if request != self._request:
             return
         if isinstance(result, Exception):
             self.stats_panel.reset(f"Statistics unavailable. {result}")
         else:
-            self.stats_panel.show_statistics(result, cutoff_m)
+            self.stats_panel.show_statistics(result, roi_active=self._roi is not None)
+
+    def _edit_roi(self) -> None:
+        target = self.before_actors.get("target")
+        if target is None:
+            return
+        roi = self._roi
+        if roi is None:
+            bounds = target.mapper.dataset.bounds
+            padded = []
+            for lo, hi in zip(bounds[::2], bounds[1::2]):
+                pad = max((hi - lo) * .001, abs(lo) * 1e-6, abs(hi) * 1e-6, 1e-6)
+                padded.extend((lo - pad, hi + pad))
+            roi = MetricROI(tuple(padded))
+        self.stats_panel.roi_controls.begin_edit(roi)
+        self._draw_roi(None)
+        if self.plotter.iren is not None:
+            self.plotter.subplot(0, 1 if self.after_actors else 0)
+            self._roi_widget = self.plotter.add_box_widget(
+                self._read_roi_widget, bounds=roi.bounds_m, factor=1., rotation_enabled=False,
+                color=_ROI_COLOR, pass_widget=True,
+            )
+            self._roi_widget.GetHandleProperty().SetColor(pv.Color(_ROI_COLOR).float_rgb)
+            self._roi_widget.SetHandleSize(.015)
+            self.plotter.render()
+
+    def _read_roi_widget(self, box: pv.PolyData, widget) -> None:
+        # PyVista also calls back during creation, before there has been a drag.
+        if widget is self._roi_widget:
+            try:
+                roi = MetricROI(tuple(box.bounds))
+            except ValueError:
+                return
+            self.stats_panel.roi_controls.set_bounds(roi)
+
+    def _place_roi_widget(self, roi: MetricROI) -> None:
+        if self._roi_widget is not None:
+            self._roi_widget.PlaceWidget(roi.bounds_m)
+            self.plotter.render()
+
+    def _close_roi_editor(self) -> None:
+        if self._roi_widget is not None:
+            self._roi_widget = None
+            self.plotter.clear_box_widgets()
+        self.stats_panel.roi_controls.finish_edit(self._roi is not None)
+
+    def _cancel_roi_edit(self) -> None:
+        self._close_roi_editor()
+        self._draw_roi(self._roi)
+
+    def _apply_roi(self, roi: MetricROI | None) -> None:
+        changed = roi != self._roi
+        self._roi = roi
+        self._close_roi_editor()
+        self._draw_roi(roi)
+        if changed:
+            self._calculate_statistics()
+
+    def _draw_roi(self, roi: MetricROI | None) -> None:
+        for renderer in self.plotter.renderers:
+            renderer.remove_actor(_ROI_ACTOR, render=False)
+        if roi is not None:
+            outline = pv.Box(bounds=roi.bounds_m).outline()
+            for column in range(2 if self.after_actors else 1):
+                self.plotter.subplot(0, column)
+                self.plotter.add_mesh(outline, name=_ROI_ACTOR, color=_ROI_COLOR, line_width=2,
+                                      pickable=False, reset_camera=False, render=False)
+        self.plotter.render()
 
     def _display_preview(self, preview: ComparisonPreview) -> None:
         scan_details = (
@@ -391,5 +493,6 @@ class ComparisonWindow(QMainWindow):
             return
         self._request += 1
         self.load_pool.clear()
+        self._close_roi_editor()
         self.plotter.close()
         super().closeEvent(event)

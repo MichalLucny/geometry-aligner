@@ -11,7 +11,22 @@ from .model import ComparisonPreview
 
 MAX_STATS_POINTS = 50_000
 POINTSSIM_NEIGHBORS = 12
-PointSSIMFeatures = tuple[np.ndarray | None, np.ndarray | None]
+
+
+@dataclass(frozen=True)
+class MetricROI:
+    """Axis-aligned bounds as (xmin, xmax, ymin, ymax, zmin, zmax) in meters."""
+
+    bounds_m: tuple[float, float, float, float, float, float]
+
+    def __post_init__(self) -> None:
+        if (len(self.bounds_m) != 6 or not np.isfinite(self.bounds_m).all()
+                or any(lo >= hi for lo, hi in zip(self.bounds_m[::2], self.bounds_m[1::2]))):
+            raise ValueError("Enter a finite minimum below the maximum on each axis.")
+
+    def rows(self, xyz_m: np.ndarray) -> np.ndarray:
+        lower, upper = self.bounds_m[::2], self.bounds_m[1::2]
+        return np.flatnonzero(((xyz_m >= lower) & (xyz_m <= upper)).all(axis=1))
 
 
 @dataclass(frozen=True)
@@ -21,7 +36,6 @@ class PoseStatistics:
     hausdorff_m: float
     hausdorff_96_m: float
     pointssim_geometry: float | None
-    pointssim_luminance: float | None
     _source_distances: np.ndarray
     _target_distances: np.ndarray
 
@@ -40,6 +54,8 @@ class ComparisonStatistics:
     neighbors: int
     before: PoseStatistics | None
     after: PoseStatistics | None
+    after_source_count: int | None
+    after_neighbors: int | None
 
 
 def _sample_rows(count: int, limit: int) -> slice | np.ndarray:
@@ -48,21 +64,22 @@ def _sample_rows(count: int, limit: int) -> slice | np.ndarray:
     return np.linspace(0, count - 1, num=limit, dtype=np.intp)
 
 
-def _pointssim_features(tree: cKDTree, rgb: np.ndarray, k: int) -> PointSSIMFeatures:
-    if k < 2:
-        return None, None
-    distances, neighbors = tree.query(tree.data, k=k)
+def _sample(xyz_m: np.ndarray, limit: int, roi: MetricROI | None) -> cKDTree:
+    if roi is None:
+        rows = _sample_rows(len(xyz_m), limit)
+    else:
+        inside = roi.rows(xyz_m)
+        rows = inside[_sample_rows(len(inside), limit)]
+    return cKDTree(xyz_m[rows])
+
+
+def _pointssim_geometry(tree: cKDTree, k: int) -> np.ndarray | None:
+    if k < 3:
+        return None
+    distances, _ = tree.query(tree.data, k=k)
     if not np.isfinite(distances).all():
         raise ValueError("PointSSIM neighborhood distances exceed the supported range.")
-    geometry = distances[:, 1:].var(axis=1, ddof=1) if k >= 3 else None
-    # Keep the query point in its own luminance neighborhood even with duplicate XYZ.
-    rows = np.arange(len(rgb))
-    own = neighbors == rows[:, None]
-    own_column = np.where(own.any(axis=1), own.argmax(axis=1), k - 1)
-    neighbors[rows, own_column] = neighbors[:, -1]
-    neighbors[:, -1] = rows
-    luminance = np.floor(rgb @ np.array([.2126, .7152, .0722]) + .5)
-    return geometry, luminance[neighbors].var(axis=1, ddof=1)
+    return distances[:, 1:].var(axis=1, ddof=1)
 
 
 def _pointssim(
@@ -82,7 +99,7 @@ def _pointssim(
 
 def _compare_pose(
     source: cKDTree, target: cKDTree,
-    source_features: PointSSIMFeatures, target_features: PointSSIMFeatures,
+    source_features: np.ndarray | None, target_features: np.ndarray | None,
 ) -> PoseStatistics:
     forward, source_to_target = target.query(source.data)
     reverse, target_to_source = source.query(target.data)
@@ -96,38 +113,38 @@ def _compare_pose(
         hausdorff_m=float(max(forward[-1], reverse[-1])),
         hausdorff_96_m=float(max(forward[ceil(.96 * len(forward)) - 1],
                                  reverse[ceil(.96 * len(reverse)) - 1])),
-        pointssim_geometry=_pointssim(source_features[0], target_features[0],
+        pointssim_geometry=_pointssim(source_features, target_features,
                                        source_to_target, target_to_source),
-        pointssim_luminance=_pointssim(source_features[1], target_features[1],
-                                        source_to_target, target_to_source),
         _source_distances=forward,
         _target_distances=reverse,
     )
 
 
 def compare_preview(
-    preview: ComparisonPreview, *, max_points: int = MAX_STATS_POINTS,
+    preview: ComparisonPreview, *, max_points: int = MAX_STATS_POINTS, roi: MetricROI | None = None,
 ) -> ComparisonStatistics:
-    """Compare the same bounded source and target sample in both poses."""
+    """Compare bounded samples, selecting points in the fixed scene box for each pose."""
     if max_points < 1:
         raise ValueError("max_points must be positive")
-    source_rows = _sample_rows(len(preview.source.xyz_m), max_points)
-    target_rows = _sample_rows(len(preview.target.xyz_m), max_points)
-    source_xyz = preview.source.xyz_m[source_rows]
-    target_xyz = preview.target.xyz_m[target_rows]
-    k = min(POINTSSIM_NEIGHBORS, len(source_xyz), len(target_xyz))
-    if not k:
-        return ComparisonStatistics(len(source_xyz), len(target_xyz), k, None, None)
-
-    source = cKDTree(source_xyz)
-    target = cKDTree(target_xyz)
+    source = _sample(preview.source.xyz_m, max_points, roi)
+    target = _sample(preview.target.xyz_m, max_points, roi)
+    k = min(POINTSSIM_NEIGHBORS, source.n, target.n)
+    after_count = after_k = None
+    before = after = None
     with np.errstate(over="raise", invalid="raise"):
-        source_features = _pointssim_features(source, preview.source.rgb[source_rows], k)
-        target_features = _pointssim_features(target, preview.target.rgb[target_rows], k)
-        before = _compare_pose(source, target, source_features, target_features)
-        after = None
+        source_features = _pointssim_geometry(source, k)
+        target_features = _pointssim_geometry(target, k)
+        if k:
+            before = _compare_pose(source, target, source_features, target_features)
         if preview.aligned_source is not None:
-            # Rigid alignment preserves local neighborhood features.
-            aligned = cKDTree(preview.aligned_source.xyz_m[source_rows])
-            after = _compare_pose(aligned, target, source_features, target_features)
-    return ComparisonStatistics(len(source_xyz), len(target_xyz), k, before, after)
+            aligned = _sample(preview.aligned_source.xyz_m, max_points, roi)
+            after_count = aligned.n
+            after_k = min(POINTSSIM_NEIGHBORS, after_count, target.n)
+            if after_k:
+                # Cropping can change which source vertices contribute to the neighborhoods.
+                if roi is not None:
+                    source_features = _pointssim_geometry(aligned, after_k)
+                if after_k != k:
+                    target_features = _pointssim_geometry(target, after_k)
+                after = _compare_pose(aligned, target, source_features, target_features)
+    return ComparisonStatistics(source.n, target.n, k, before, after, after_count, after_k)

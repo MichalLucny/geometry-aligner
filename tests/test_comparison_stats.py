@@ -6,10 +6,9 @@ import pytest
 from geometry_aligner.viewer.model import CloudSample, ComparisonPreview
 
 
-def _cloud(xs, grays=None):
+def _cloud(xs):
     xyz = np.column_stack((xs, np.zeros((len(xs), 2))))
-    gray = np.zeros(len(xs), dtype=np.uint8) if grays is None else grays
-    rgb = np.repeat(np.asarray(gray)[:, None], 3, axis=1)
+    rgb = np.zeros_like(xyz, dtype=np.uint8)
     return CloudSample(Path("test.ply"), np.arange(len(xs)), xyz, rgb)
 
 
@@ -41,14 +40,12 @@ def test_hausdorff_96_uses_nearest_rank_per_direction():
 def test_pointssim_variance_and_directional_pooling():
     from geometry_aligner.viewer.statistics import compare_preview
 
-    source = _cloud([0., 2., 6.], [0, 60, 120])
-    target = _cloud([0., 2., 4.], [0, 30, 60])
+    source = _cloud([0., 2., 6.])
+    target = _cloud([0., 2., 4.])
     result = compare_preview(ComparisonPreview(None, source, target, None))
     assert result.neighbors == 3
     # Geometry variances are [8, 2, 2] and [2, 0, 2].
     assert result.before.pointssim_geometry == pytest.approx(5 / 12)
-    # Each neighborhood contains all three colors. Halving luminance quarters variance.
-    assert result.before.pointssim_luminance == pytest.approx(.25)
 
 
 def test_sample_cap_reuses_before_and_after_vertices():
@@ -63,7 +60,6 @@ def test_sample_cap_reuses_before_and_after_vertices():
     assert result.after.hausdorff_m == 0.
     assert result.after.fscore(1.) == (1., 1., 1.)
     assert result.after.pointssim_geometry == pytest.approx(1.)
-    assert result.after.pointssim_luminance == pytest.approx(1.)
 
 
 def test_empty_cloud_has_no_stats():
@@ -72,3 +68,46 @@ def test_empty_cloud_has_no_stats():
     result = compare_preview(ComparisonPreview(None, _cloud([]), _cloud([1.]), None))
     assert result.before is None
     assert result.after is None
+
+
+def test_roi_crops_each_pose_before_sampling_and_excludes_outside_neighbors():
+    from geometry_aligner.viewer.statistics import MetricROI, compare_preview
+
+    reference = _cloud([0., .05, .6, 1.])
+    source = _cloud([-1., 0., .05, .6])
+    aligned = _cloud([0., 1., 1.05, 1.6])
+    roi = MetricROI((0., 1., -.1, .1, -.1, .1))
+    result = compare_preview(ComparisonPreview(None, source, reference, aligned), roi=roi, max_points=2)
+    assert (result.source_count, result.after_source_count, result.target_count) == (2, 2, 2)
+    assert result.before.hausdorff_m == pytest.approx(.4)
+    assert result.after.hausdorff_m == 0.
+    # Nearby source points just outside the X boundary must be excluded.
+    shifted = _cloud([-.01, .08, 1.01])
+    result = compare_preview(ComparisonPreview(None, shifted, reference, None), roi=roi)
+    assert result.before.c2c_mean_m == pytest.approx(.03)
+    assert result.before.hausdorff_m == pytest.approx(.92)
+    assert result.after is None
+
+
+def test_roi_can_have_an_empty_before_pose_and_a_valid_after_pose():
+    from geometry_aligner.viewer.statistics import MetricROI, compare_preview
+
+    target = _cloud([0., .3, .7, 1.])
+    preview = ComparisonPreview(None, _cloud([-2., -1.7, -1.3, -1.]), target, target)
+    result = compare_preview(preview, roi=MetricROI((0., 1., -1., 1., -1., 1.)))
+    assert (result.source_count, result.after_source_count, result.target_count) == (0, 4, 4)
+    assert result.before is None
+    assert result.after.fscore(.01) == (1., 1., 1.)
+    assert result.after.pointssim_geometry == pytest.approx(1.)
+
+
+@pytest.mark.parametrize("bounds", [
+    (0., 1., 0., 1., 0., np.inf),
+    (0., 0., 0., 1., 0., 1.),
+    (1., 0., 0., 1., 0., 1.),
+])
+def test_roi_requires_finite_increasing_bounds(bounds):
+    from geometry_aligner.viewer.statistics import MetricROI
+
+    with pytest.raises(ValueError):
+        MetricROI(bounds)

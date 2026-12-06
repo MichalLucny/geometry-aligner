@@ -87,9 +87,35 @@ def test_comparison_stats_populate_and_follow_fscore_cutoff(saved_pair, window):
     assert values["c2c_mean_m", "after"].text() == "0.000"
     assert values["fscore", "before"].text() == "0.0%"
     assert values["pointssim_geometry", "after"].text() == "1.000"
+    assert ("pointssim_luminance", "after") not in values
     panel.cutoff.setValue(500.)
     assert values["fscore", "before"].text() == "33.3%"
     assert values["fscore", "after"].text() == "100.0%"
+
+
+def test_metric_roi_applies_in_reference_frame_and_can_be_cleared(saved_pair, window):
+    window.open_run(saved_pair[0])
+    panel = window.stats_panel
+    values = panel.values
+    _wait_for(lambda: values["fscore", "after"].text() == "100.0%")
+    panel.cutoff.setValue(20.)
+    controls = panel.roi_controls
+    controls.edit_button.click()
+    assert controls.editor.isVisibleTo(controls)
+    for field, value in zip(controls.fields, ("-2", "0.2", "-0.3", "0.9", "0.25", "0.35")):
+        field.setText(value)
+    controls.apply_button.click()
+    _wait_for(lambda: values["fscore", "after"].text() == "100.0%")
+    assert values["fscore", "before"].text() == "—"
+    assert "0 before" in panel.status.text()
+    assert "3 after" in panel.status.text()
+    assert panel.cutoff.value() == 20.
+    assert all("metric-roi" in renderer.actors for renderer in window.plotter.renderers)
+    assert window.before_actors["source"].mapper.dataset.n_points == 3
+    controls.clear_button.click()
+    _wait_for(lambda: values["fscore", "before"].text() == "0.0%")
+    assert all("metric-roi" not in renderer.actors for renderer in window.plotter.renderers)
+    assert panel.cutoff.value() == 20.
 
 
 def test_moved_input_relink_is_read_only(saved_pair, tmp_path):
@@ -290,6 +316,56 @@ def test_alignment_dialog_selects_paths_and_avoids_existing_results(saved_pair, 
     assert args[args.index("--output-dir") + 1] == str(dialog.request.output_dir)
     assert "--source-unit" not in args and "--target-unit" not in args
     assert not dialog.request.output_dir.exists()
+
+
+def test_rerun_prefills_saved_settings_and_uses_a_new_folder(saved_pair, window, tmp_path, monkeypatch):
+    from geometry_aligner.viewer.alignment import AlignmentDialog
+
+    accepted = saved_pair[0]
+    original = read_result(accepted)
+    checkpoint = tmp_path / "weights.tar"
+    checkpoint.touch()
+    report_path = accepted / "report.json"
+    original.report.update(
+        configuration={"checkpoint": str(checkpoint), "voxel_size_m": .01, "seed": 77},
+        unit_selection={"source": "automatic", "target": "explicit"},
+    )
+    report_path.write_text(json.dumps(original.report), encoding="utf-8")
+    saved_report = report_path.read_bytes()
+
+    def edit_settings(dialog):
+        assert dialog.source_field.text() == str(original.source_path)
+        assert dialog.target_field.text() == str(original.target_path)
+        assert dialog.destination_field.text() == str(accepted.parent)
+        assert dialog.checkpoint_field.text() == str(checkpoint)
+        assert dialog.source_unit_field.text() == "auto"
+        assert dialog.target_unit_field.text() == "m"
+        assert float(dialog.settings_fields["voxel_size_m"].text()) == .01
+        assert dialog.settings_fields["seed"].text() == "77"
+        dialog.source_unit_field.setText("0.001")
+        dialog.settings_fields["voxel_size_m"].setText("0")
+        dialog.accept()
+        assert dialog.request is None
+        assert "positive" in dialog.error_label.text()
+        dialog.settings_fields["voxel_size_m"].setText("0.02")
+        dialog.accept()
+        return dialog.result()
+
+    requests = []
+    monkeypatch.setattr(AlignmentDialog, "exec", edit_settings)
+    monkeypatch.setattr(window, "_start_alignment", requests.append)
+    window.open_run(accepted)
+    _wait_for(window.rerun_button.isEnabled)
+    window.rerun_button.click()
+    request, = requests
+    assert request.output_dir.parent == accepted.parent
+    assert request.output_dir != accepted
+    args = request.arguments()
+    assert float(args[args.index("--voxel-size") + 1]) == .02
+    assert float(args[args.index("--source-unit") + 1]) == .001
+    assert args[args.index("--target-unit") + 1] == "m"
+    assert args[args.index("--seed") + 1] == "77"
+    assert report_path.read_bytes() == saved_report
 
 
 @pytest.mark.parametrize("exit_code", [0, 2, 1])

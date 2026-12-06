@@ -125,7 +125,9 @@ python -m geometry_aligner.viewer
 python -m geometry_aligner.viewer --result-dir results/pair-01
 ~~~
 
-Click **Align scans…** to choose a source PLY, a reference PLY, and the folder to save in. Leave **Result folder name** blank to use a name based on the scan filenames. The app creates a new result folder and uses automatic units. It uses the configured or local GeDi checkpoint, or prompts for the checkpoint file. The result opens in the comparison viewer when alignment finishes.
+Click **Align scans…** to choose a source PLY, a reference PLY, and the folder to save in. Leave **Result folder name** blank to use a name based on the scan filenames. Units default to automatic, and the GeDi checkpoint defaults to the configured or local file when available. The result opens in the comparison viewer when alignment finishes.
+
+Click **Rerun alignment…** on an open result to reuse its scans and saved settings. You can change the input units, GeDi checkpoint, working voxel size, descriptor radius, TEASER++ noise bound, keypoint cap, CUDA batch size, or sampling seed. Each rerun saves to a new result folder.
 
 To review an existing run, click **Open result folder…** and choose the folder containing `report.json`. Saved runs can be viewed without the CUDA registration backends. Both views use meters and share a camera and the same target points. Drag to orbit, middle-drag to pan, scroll to zoom, or use **Reset to target**. Adjust point size and scan visibility in the toolbar, and select **Original RGB** to see the captured colors.
 
@@ -135,10 +137,12 @@ The viewer displays a reproducible spatial preview with at most 500,000 points p
 
 The [one-page metrics guide](docs/point-cloud-metrics.pdf) explains each statistic and whether higher or lower is better.
 
-The right panel compares the first scan (source) with the second (reference) before and after alignment. It uses up to 50,000 points per cloud from the viewer preview and uses the same source vertices in both poses. The panel shows the sample sizes. Distance values describe the samples and are displayed in millimeters.
+The right panel compares the first scan (source) with the second (reference) before and after alignment. It samples up to 50,000 points per cloud from the viewer preview. With no ROI, the same source vertices are used in both poses. Distance values describe the samples and are displayed in millimeters.
+
+Click **Set 3D ROI…** to limit the statistics to a box. Drag the handles or enter the minimum and maximum XYZ coordinates in meters in the reference frame, then click **Apply ROI**. The box selects points separately from the before and after poses. All metrics, including nearest-neighbor searches and PointSSIM neighborhoods, use points inside the box. The panel shows the counts for each pose and indicates when either cloud has no points in the box. **Clear ROI** returns to the full preview. The ROI applies to the viewer statistics for the open run.
 
 - **C2C mean and RMSE** use the Euclidean nearest-reference distance for every sampled source point. [Diaz et al.](https://doi.org/10.1007/978-3-031-43699-4_20)
-- **PointSSIM** reports separate symmetric scores for geometry and luminance on a 0–1 scale. It uses sample variance, mean pooling and neighborhoods of 12 points including the center, reduced for small scans. Geometry uses the distances to the other neighbors. Luminance uses rounded, 8-bit BT.709 values from the original RGB. [Alexiou and Ebrahimi](https://doi.org/10.1109/ICMEW46912.2020.9106005) · [Reference implementation](https://github.com/mmspg/pointssim)
+- **PointSSIM geometry** compares the local variance of neighbor distances and reports a symmetric score on a 0–1 scale. It uses sample variance, mean pooling and neighborhoods of up to 12 points, including the center. [Alexiou and Ebrahimi](https://doi.org/10.1109/ICMEW46912.2020.9106005) · [Reference implementation](https://github.com/mmspg/pointssim)
 - **F-score** is the harmonic mean of source-to-reference precision and reference-to-source recall. Both count distances strictly below the editable cutoff. The cutoff starts at the saved run's evaluation threshold and applies to both poses. [Tanks and Temples](https://www.tanksandtemples.org/tutorial/)
 - **Hausdorff** uses the larger of the two directed maximum distances. **Hausdorff 96%** uses the larger of the two directed 96th percentiles, computed by nearest rank. [Javaheri et al.](https://arxiv.org/abs/2003.13669)
 

@@ -9,8 +9,20 @@ from PySide6.QtWidgets import (
     QLineEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
+from ..registration import RegistrationConfig
+from ..transform import meters_per_unit
+from .model import ComparisonPreview
+
 
 _CHECKPOINT_PATH = Path("third_party/gedi/data/chkpts/3dmatch/chkpt.tar")
+_OPTIONS = (
+    ("voxel_size_m", "--voxel-size", "Working voxel size (m)", float),
+    ("descriptor_radius_m", "--descriptor-radius", "GeDi descriptor radius (m)", float),
+    ("noise_bound_m", "--noise-bound", "TEASER++ noise bound (m)", float),
+    ("keypoint_cap", "--keypoint-cap", "Keypoint cap per cloud", int),
+    ("descriptor_batch_size", "--descriptor-batch-size", "CUDA descriptor batch size", int),
+    ("seed", "--seed", "Sampling seed", int),
+)
 
 
 @dataclass(frozen=True)
@@ -19,12 +31,22 @@ class AlignmentRequest:
     target: Path
     output_dir: Path
     checkpoint: Path
+    source_unit: str = "auto"
+    target_unit: str = "auto"
+    configuration: RegistrationConfig | None = None
 
     def arguments(self) -> list[str]:
-        return [
+        args = [
             "-m", "geometry_aligner", "--source", str(self.source), "--target", str(self.target),
             "--output-dir", str(self.output_dir), "--checkpoint", str(self.checkpoint),
         ]
+        for flag, value in (("--source-unit", self.source_unit), ("--target-unit", self.target_unit)):
+            if value != "auto":
+                args.extend((flag, value))
+        if self.configuration is not None:
+            for key, flag, _, _ in _OPTIONS:
+                args.extend((flag, str(getattr(self.configuration, key))))
+        return args
 
 
 def _default_checkpoint() -> Path | None:
@@ -38,12 +60,11 @@ def _default_checkpoint() -> Path | None:
 
 
 class AlignmentDialog(QDialog):
-    def __init__(self, parent: QWidget):
+    def __init__(self, parent: QWidget, *, previous: ComparisonPreview | None = None):
         super().__init__(parent)
-        self.setWindowTitle("Align scans")
+        self.setWindowTitle("Rerun alignment" if previous is not None else "Align scans")
         self.setMinimumWidth(680)
         self.request: AlignmentRequest | None = None
-        self._checkpoint = _default_checkpoint()
 
         layout = QVBoxLayout(self)
         description = QLabel("Move the source scan into the reference scan’s coordinate frame.")
@@ -58,8 +79,7 @@ class AlignmentDialog(QDialog):
         self.name_field = QLineEdit()
         self.name_field.setPlaceholderText("Automatic")
         form.addRow("Result folder name", self.name_field)
-        default_folder = Path.cwd() / "results"
-        self.destination_field.setText(str(default_folder))
+        self.destination_field.setText(str(Path.cwd() / "results"))
 
         for field, button, title in (
             (self.source_field, self.source_browse, "Choose source scan"),
@@ -70,24 +90,65 @@ class AlignmentDialog(QDialog):
                 self._pick_file(field, title, "PLY point clouds (*.ply)")
             )
         self.destination_browse.clicked.connect(self._pick_destination)
-        if self._checkpoint is None:
-            self.checkpoint_field, browse = self._path_field(form, "GeDi checkpoint")
-            browse.clicked.connect(lambda: self._pick_file(
-                self.checkpoint_field, "Choose GeDi checkpoint", "Model checkpoints (*.tar *.pt *.pth)",
-            ))
+        self.checkpoint_field, browse = self._path_field(form, "GeDi checkpoint")
+        browse.clicked.connect(lambda: self._pick_file(
+            self.checkpoint_field, "Choose GeDi checkpoint", "Model checkpoints (*.tar *.pt *.pth)",
+        ))
+        checkpoint = _default_checkpoint()
+        if checkpoint is not None:
+            self.checkpoint_field.setText(str(checkpoint))
+
+        self.source_unit_field = QLineEdit("auto")
+        self.target_unit_field = QLineEdit("auto")
+        for label, field in (("Source units", self.source_unit_field), ("Reference units", self.target_unit_field)):
+            field.setToolTip("Enter auto, m, mm, or a positive meters-per-input-unit factor.")
+            form.addRow(label, field)
+        self.settings_fields: dict[str, QLineEdit] = {}
+        for key, _, label, _ in _OPTIONS:
+            field = QLineEdit(str(getattr(RegistrationConfig, key)))
+            form.addRow(label, field)
+            self.settings_fields[key] = field
+        if previous is not None:
+            self._prefill(previous)
 
         self.error_label = QLabel()
         self.error_label.setWordWrap(True)
         self.error_label.setStyleSheet("color: #ffc98f;")
         layout.addWidget(self.error_label)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        align = buttons.addButton("Align", QDialogButtonBox.ButtonRole.AcceptRole)
+        align = buttons.addButton("Rerun alignment" if previous is not None else "Align",
+                                  QDialogButtonBox.ButtonRole.AcceptRole)
         align.setProperty("primary", True)
         align.setDefault(True)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.source_field.setFocus()
+
+    def _prefill(self, previous: ComparisonPreview) -> None:
+        run = previous.run
+        self.source_field.setText(str(previous.source.path))
+        self.target_field.setText(str(previous.target.path))
+        self.destination_field.setText(str(run.result_dir.parent))
+
+        configuration = run.report.get("configuration")
+        if isinstance(configuration, dict):
+            checkpoint = configuration.get("checkpoint")
+            if isinstance(checkpoint, str) and checkpoint:
+                self.checkpoint_field.setText(checkpoint)
+            for key, field in self.settings_fields.items():
+                if type(configuration.get(key)) in (int, float):
+                    field.setText(str(configuration[key]))
+
+        selection = run.report.get("unit_selection")
+        for role, field, factor in (
+            ("source", self.source_unit_field, run.source_m_per_unit),
+            ("target", self.target_unit_field, run.target_m_per_unit),
+        ):
+            if isinstance(selection, dict) and selection.get(role) == "automatic":
+                field.setText("auto")
+            else:
+                field.setText({1.: "m", .001: "mm"}.get(factor, str(factor)))
 
     @staticmethod
     def _path_field(form: QFormLayout, label: str) -> tuple[QLineEdit, QPushButton]:
@@ -148,13 +209,26 @@ class AlignmentDialog(QDialog):
                 if path.suffix.casefold() != ".ply" or not path.is_file():
                     raise ValueError(f"Choose an existing {label} PLY file.")
             destination = self._output_dir(source, target)
-            checkpoint = self._checkpoint
-            if checkpoint is None:
-                checkpoint = Path(self.checkpoint_field.text().strip()).expanduser().resolve()
+            checkpoint = Path(self.checkpoint_field.text().strip()).expanduser().resolve()
             if not checkpoint.is_file():
                 raise ValueError("Choose the GeDi checkpoint file.")
+            source_unit = self.source_unit_field.text().strip().lower() or "auto"
+            target_unit = self.target_unit_field.text().strip().lower() or "auto"
+            options = {}
+            for key, _, label, parse in _OPTIONS:
+                try:
+                    options[key] = parse(self.settings_fields[key].text())
+                except ValueError as exc:
+                    description = "a whole number" if parse is int else "a number"
+                    raise ValueError(f"{label} must be {description}.") from exc
+            config = RegistrationConfig(
+                source, target,
+                1. if source_unit == "auto" else meters_per_unit(source_unit),
+                1. if target_unit == "auto" else meters_per_unit(target_unit),
+                checkpoint, **options,
+            )
         except (ValueError, OSError, RuntimeError) as error:
             self.error_label.setText(str(error))
             return
-        self.request = AlignmentRequest(source, target, destination, checkpoint)
+        self.request = AlignmentRequest(source, target, destination, checkpoint, source_unit, target_unit, config)
         super().accept()

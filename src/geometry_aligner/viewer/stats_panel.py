@@ -3,6 +3,7 @@
 from PySide6.QtCore import QLocale, Qt, Slot
 from PySide6.QtWidgets import QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout
 
+from .roi_controls import RoiControls
 from .statistics import ComparisonStatistics
 
 
@@ -13,8 +14,6 @@ _METRICS = (
      "Root-mean-square source-to-reference distance across all sampled points."),
     ("pointssim_geometry", "PointSSIM geometry",
      "Symmetric similarity of local neighbor-distance variance, from 0 to 1."),
-    ("pointssim_luminance", "PointSSIM luminance",
-     "Symmetric similarity of local luminance variance, from 0 to 1."),
     ("fscore", "F-score", "Harmonic mean of precision and recall at the selected cutoff."),
     ("precision", "Precision", "Fraction of source points strictly within the cutoff of the reference."),
     ("recall", "Recall", "Fraction of reference points strictly within the cutoff of the source."),
@@ -43,6 +42,8 @@ class ComparisonStatsPanel(QFrame):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self.roi_controls = RoiControls()
+        layout.addWidget(self.roi_controls)
 
         cutoff_row = QHBoxLayout()
         cutoff_label = QLabel("F-score cutoff")
@@ -55,6 +56,7 @@ class ComparisonStatsPanel(QFrame):
         self.cutoff.setSuffix(" mm")
         self.cutoff.setSingleStep(1.)
         self.cutoff.setKeyboardTracking(False)
+        self.cutoff.setValue(45.)
         self.cutoff.setToolTip("Counts distances strictly below this threshold. Starts at the run's evaluation cutoff.")
         cutoff_label.setBuddy(self.cutoff)
         cutoff_row.addWidget(self.cutoff)
@@ -86,26 +88,43 @@ class ComparisonStatsPanel(QFrame):
         self.cutoff.valueChanged.connect(self._update_fscore)
         self.reset()
 
-    def reset(self, message: str = "Open a result to compare the source and reference.") -> None:
+    def reset(
+        self, message: str = "Open a result to compare the source and reference.",
+        *, cutoff_m: float | None = None,
+    ) -> None:
         self._stats = None
         self.status.setText(message)
         self.cutoff.setEnabled(False)
-        self.cutoff.setValue(45.)
+        if cutoff_m is not None:
+            self.cutoff.setValue(cutoff_m * 1000)
         for value in self.values.values():
             value.setText("—")
 
-    def show_statistics(self, stats: ComparisonStatistics, initial_cutoff_m: float) -> None:
+    def show_statistics(self, stats: ComparisonStatistics, *, roi_active: bool = False) -> None:
         self._stats = stats
-        summary = f"Sampled points   {stats.source_count:,} source · {stats.target_count:,} reference"
+        summary = []
+        if roi_active:
+            summary.append(f"3D ROI · {stats.target_count:,} reference points")
+            source_counts = f"Source points   {stats.source_count:,} before"
+            if stats.after_source_count is not None:
+                source_counts += f" · {stats.after_source_count:,} after"
+            summary.append(source_counts)
+        else:
+            summary.append(f"Sampled points   {stats.source_count:,} source · {stats.target_count:,} reference")
+        neighborhoods = [k for k in (stats.neighbors, stats.after_neighbors) if k is not None and k >= 3]
+        if len(set(neighborhoods)) > 1:
+            summary.append(f"PointSSIM neighbors   {stats.neighbors} before · {stats.after_neighbors} after")
+        elif neighborhoods:
+            summary.append(f"PointSSIM neighborhood   {neighborhoods[0]} points")
+        needed = "source and reference points inside the ROI" if roi_active else "source and reference points"
         if stats.before is None:
-            self.status.setText(f"{summary}\nBoth clouds need finite points.")
-            return
-        summary += f"\nPointSSIM neighborhood   {stats.neighbors} points"
-        if stats.after is None:
-            summary += "\nAfter alignment unavailable"
-        self.status.setText(summary)
-        self.cutoff.setValue(initial_cutoff_m * 1000)
-        self.cutoff.setEnabled(True)
+            summary.append(f"Before requires {needed}.")
+        if stats.after_source_count is None:
+            summary.append("After alignment unavailable")
+        elif stats.after is None:
+            summary.append(f"After requires {needed}.")
+        self.status.setText("\n".join(summary))
+        self.cutoff.setEnabled(stats.before is not None or stats.after is not None)
         for stage, pose in (("before", stats.before), ("after", stats.after)):
             if pose is None:
                 continue
