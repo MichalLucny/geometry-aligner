@@ -379,25 +379,27 @@ class ComparisonWindow(QMainWindow):
         if self.plotter.iren is not None:
             self.plotter.subplot(0, 1 if self.after_actors else 0)
             self._roi_widget = self.plotter.add_box_widget(
-                self._read_roi_widget, bounds=roi.bounds_m, factor=1., rotation_enabled=False,
+                self._read_roi_widget, bounds=roi.bounds_m, factor=1., rotation_enabled=True,
                 color=_ROI_COLOR, pass_widget=True,
             )
             self._roi_widget.GetHandleProperty().SetColor(pv.Color(_ROI_COLOR).float_rgb)
             self._roi_widget.SetHandleSize(.015)
-            self.plotter.render()
+            self._place_roi_widget(roi)
 
     def _read_roi_widget(self, box: pv.PolyData, widget) -> None:
         # PyVista also calls back during creation, before there has been a drag.
         if widget is self._roi_widget:
             try:
-                roi = MetricROI(tuple(box.bounds))
+                # VTK supplies six signed-axis face centers after the eight vertices.
+                roi = MetricROI.from_face_centers(box.points[8:14])
             except ValueError:
                 return
-            self.stats_panel.roi_controls.set_bounds(roi)
+            self.stats_panel.roi_controls.set_roi(roi)
 
     def _place_roi_widget(self, roi: MetricROI) -> None:
         if self._roi_widget is not None:
             self._roi_widget.PlaceWidget(roi.bounds_m)
+            self._roi_widget.SetTransform(pv.Transform(roi.matrix))
             self.plotter.render()
 
     def _close_roi_editor(self) -> None:
@@ -423,6 +425,7 @@ class ComparisonWindow(QMainWindow):
             renderer.remove_actor(_ROI_ACTOR, render=False)
         if roi is not None:
             outline = pv.Box(bounds=roi.bounds_m).outline()
+            outline.transform(roi.matrix, inplace=True)
             for column in range(2 if self.after_actors else 1):
                 self.plotter.subplot(0, column)
                 self.plotter.add_mesh(outline, name=_ROI_ACTOR, color=_ROI_COLOR, line_width=2,

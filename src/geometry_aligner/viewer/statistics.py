@@ -1,10 +1,12 @@
 """Reproducible nearest-neighbor and PointSSIM statistics for a viewer preview."""
 
 from dataclasses import dataclass
-from math import ceil
+from math import ceil, remainder
+from warnings import catch_warnings, filterwarnings
 
 import numpy as np
 from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
 
 from .model import ComparisonPreview
 
@@ -15,18 +17,62 @@ POINTSSIM_NEIGHBORS = 12
 
 @dataclass(frozen=True)
 class MetricROI:
-    """Axis-aligned bounds as (xmin, xmax, ymin, ymax, zmin, zmax) in meters."""
+    """Unrotated XYZ bounds in meters and fixed-axis XYZ angles about the box center."""
 
     bounds_m: tuple[float, float, float, float, float, float]
+    rotation_deg: tuple[float, float, float] = (0., 0., 0.)
 
     def __post_init__(self) -> None:
         if (len(self.bounds_m) != 6 or not np.isfinite(self.bounds_m).all()
                 or any(lo >= hi for lo, hi in zip(self.bounds_m[::2], self.bounds_m[1::2]))):
             raise ValueError("Enter a finite minimum below the maximum on each axis.")
+        if len(self.rotation_deg) != 3 or not np.isfinite(self.rotation_deg).all():
+            raise ValueError("Enter three finite rotation angles.")
+
+    @classmethod
+    def from_face_centers(cls, faces: np.ndarray) -> "MetricROI":
+        """Recover the box from consecutive pairs of negative and positive face centers."""
+        negative, positive = faces[::2], faces[1::2]
+        edges = positive - negative
+        widths = np.linalg.norm(edges, axis=1)
+        if not np.isfinite(widths).all() or np.any(widths <= 0):
+            raise ValueError("ROI faces must enclose a volume.")
+        center = (negative / 2 + positive / 2).mean(axis=0)
+        half = widths / 2
+        bounds = tuple(np.column_stack((center - half, center + half)).ravel())
+        rotation = Rotation.from_matrix((edges / widths[:, None]).T)
+        with catch_warnings():
+            # At gimbal lock SciPy chooses one of the equivalent angle triples.
+            filterwarnings("ignore", message="Gimbal lock detected.*", category=UserWarning)
+            angles = tuple(rotation.as_euler("xyz", degrees=True))
+        return cls(bounds, angles)
+
+    def _basis(self) -> np.ndarray:
+        angles = [remainder(angle, 360.) for angle in self.rotation_deg]
+        return Rotation.from_euler("xyz", angles, degrees=True).as_matrix()
+
+    @property
+    def matrix(self) -> np.ndarray:
+        """Transform the original bounds to the rotated box without moving its center."""
+        bounds = np.asarray(self.bounds_m).reshape(3, 2)
+        center = (bounds[:, 0] / 2 + bounds[:, 1] / 2)
+        matrix = np.eye(4)
+        matrix[:3, :3] = self._basis()
+        matrix[:3, 3] = center - matrix[:3, :3] @ center
+        return matrix
 
     def rows(self, xyz_m: np.ndarray) -> np.ndarray:
         lower, upper = self.bounds_m[::2], self.bounds_m[1::2]
-        return np.flatnonzero(((xyz_m >= lower) & (xyz_m <= upper)).all(axis=1))
+        if self.rotation_deg == (0., 0., 0.):
+            inside = ((xyz_m >= lower) & (xyz_m <= upper)).all(axis=1)
+        else:
+            lower, upper = np.asarray(lower) / 2, np.asarray(upper) / 2
+            centered = xyz_m - (upper + lower)
+            local = centered @ self._basis()
+            # Include points on a face despite roundoff in the inverse rotation.
+            tolerance = 16 * np.finfo(float).eps * np.abs(self.bounds_m).max()
+            inside = (np.abs(local) <= upper - lower + tolerance).all(axis=1)
+        return np.flatnonzero(inside)
 
 
 @dataclass(frozen=True)

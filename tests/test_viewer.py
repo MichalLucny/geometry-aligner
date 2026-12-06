@@ -118,6 +118,28 @@ def test_metric_roi_applies_in_reference_frame_and_can_be_cleared(saved_pair, wi
     assert panel.cutoff.value() == 20.
 
 
+def test_metric_roi_rotation_changes_the_sample_and_the_outline(saved_pair, window):
+    window.open_run(saved_pair[0])
+    panel = window.stats_panel
+    controls = panel.roi_controls
+    _wait_for(lambda: panel.values["fscore", "after"].text() == "100.0%")
+    controls.edit_button.click()
+    for field, value in zip(controls.fields, ("-0.5", "0.7", "0.2", "0.4", "0.25", "0.35")):
+        field.setText(value)
+    controls.apply_button.click()
+    _wait_for(lambda: "0 after" in panel.status.text())
+    controls.edit_button.click()
+    controls.angle_fields[2].setText("90")
+    controls.apply_button.click()
+    _wait_for(lambda: "2 after" in panel.status.text())
+    assert panel.values["fscore", "after"].text() == "100.0%"
+    for renderer in window.plotter.renderers:
+        outline = renderer.actors["metric-roi"].mapper.dataset
+        np.testing.assert_allclose(outline.bounds, [0., .2, -.3, .9, .25, .35], atol=1e-6)
+    controls.edit_button.click()
+    assert float(controls.angle_fields[2].text()) == 90.
+
+
 def test_moved_input_relink_is_read_only(saved_pair, tmp_path):
     from geometry_aligner.viewer.model import MissingScanError, load_preview
 

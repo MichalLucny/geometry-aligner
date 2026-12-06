@@ -111,3 +111,33 @@ def test_roi_requires_finite_increasing_bounds(bounds):
 
     with pytest.raises(ValueError):
         MetricROI(bounds)
+
+
+def test_rotated_roi_selects_points_inside_the_box_including_its_faces():
+    from geometry_aligner.viewer.statistics import MetricROI
+
+    center = np.array([10., 20., 30.])
+    diagonal = np.sqrt(.5)
+    xyz = center + np.array([
+        [0., 0., 0.],
+        [diagonal, diagonal, 0.],
+        [2 * diagonal, 2 * diagonal, .5],
+        [0., 1., 0.],
+        [1., 0., 0.],
+    ])
+    bounds = (8., 12., 19.7, 20.3, 29.5, 30.5)
+    rotated = MetricROI(bounds, (0., 0., 45.))
+    np.testing.assert_array_equal(rotated.rows(xyz), [0, 1, 2])
+    np.testing.assert_array_equal(MetricROI(bounds).rows(xyz), [0, 4])
+
+
+def test_roi_recovers_translation_rotation_and_size_from_widget_faces():
+    from geometry_aligner.viewer.statistics import MetricROI
+
+    center = np.array([.25, 4., -1.])
+    pairs = np.array([[0., 0., 2.], [0., -3., 0.], [.5, 0., 0.]])
+    faces = np.stack((center - pairs, center + pairs), axis=1).reshape(6, 3)
+    roi = MetricROI.from_face_centers(faces)
+    np.testing.assert_allclose(roi.bounds_m, [-1.75, 2.25, 1., 7., -1.5, -.5])
+    np.testing.assert_allclose(roi.matrix[:3, :3], (pairs / [[2.], [3.], [.5]]).T, atol=1e-14)
+    np.testing.assert_allclose(roi.matrix @ [*center, 1.], [*center, 1.])
