@@ -30,10 +30,6 @@ class MetricROI:
             raise ValueError("Enter three finite rotation angles.")
 
     @classmethod
-    def from_dict(cls, data: dict) -> "MetricROI":
-        return cls(tuple(data["bounds_m"]), tuple(data["rotation_deg"]))
-
-    @classmethod
     def from_face_centers(cls, faces: np.ndarray) -> "MetricROI":
         """Recover the box from consecutive pairs of negative and positive face centers."""
         negative, positive = faces[::2], faces[1::2]

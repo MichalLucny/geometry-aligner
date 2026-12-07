@@ -143,8 +143,6 @@ Click **Set 3D ROI…** to limit the statistics to a box. Drag a face to rotate 
 
 The box selects points separately from the before and after poses. All metrics, including nearest-neighbor searches and PointSSIM neighborhoods, use points inside the box. The panel shows the counts for each pose and indicates when either cloud has no points in the box. **Clear ROI** returns to the full preview. The ROI applies to the viewer statistics for the open run.
 
-To improve a small offset in an accepted alignment, draw the ROI around the same feature in both overlaid scans, then click **Refine translation in ROI**. The fit uses both sets of selected points and keeps the existing rotation and scale. The viewer opens a new result folder beside the original if the local fit improves and the full scans retain sufficient overlap. The new report records the local error before and after the adjustment.
-
 - **C2C mean and RMSE** use the Euclidean nearest-reference distance for every sampled source point. [Diaz et al.](https://doi.org/10.1007/978-3-031-43699-4_20)
 - **PointSSIM geometry** compares the local variance of neighbor distances and reports a symmetric score on a 0–1 scale. It uses sample variance, mean pooling and neighborhoods of up to 12 points, including the center. [Alexiou and Ebrahimi](https://doi.org/10.1109/ICMEW46912.2020.9106005) · [Reference implementation](https://github.com/mmspg/pointssim)
 - **F-score** is the harmonic mean of source-to-reference precision and reference-to-source recall. Both count distances strictly below the editable cutoff. The cutoff starts at the saved run's evaluation threshold and applies to both poses. [Tanks and Temples](https://www.tanksandtemples.org/tutorial/)

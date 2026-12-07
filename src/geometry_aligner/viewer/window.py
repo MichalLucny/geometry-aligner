@@ -1,8 +1,5 @@
 """Qt alignment controls and linked VTK comparison viewports."""
 
-from dataclasses import asdict
-import json
-import os
 from pathlib import Path
 import sys
 
@@ -199,7 +196,6 @@ class ComparisonWindow(QMainWindow):
         controls.applied.connect(self._apply_roi)
         controls.canceled.connect(self._cancel_roi_edit)
         controls.cleared.connect(lambda: self._apply_roi(None))
-        self.stats_panel.refine_button.clicked.connect(self._refine_selected_region)
         review.addWidget(self.stats_panel)
         comparisons = QHBoxLayout()
         viewports.addLayout(comparisons)
@@ -232,38 +228,13 @@ class ComparisonWindow(QMainWindow):
 
     def _start_alignment(self, request: AlignmentRequest) -> None:
         self._clear_preview()
-        self.scan_details.setText(f"Saving to {request.output_dir}")
-        self._start_alignment_process(request.output_dir, request.arguments(),
-                                      f"Aligning {request.source.name} → {request.target.name} …")
-
-    def _start_alignment_process(self, output: Path, arguments: list[str], message: str) -> None:
-        self._alignment_output = output
+        self._alignment_output = request.output_dir
         self.align_button.setEnabled(False)
-        self.rerun_button.setEnabled(False)
         self.open_button.setEnabled(False)
-        self.stats_panel.roi_controls.setEnabled(False)
-        self.stats_panel.refine_button.hide()
-        self.run_status.setText(message)
-        self.alignment_process.setArguments(arguments)
+        self.run_status.setText(f"Aligning {request.source.name} → {request.target.name} …")
+        self.scan_details.setText(f"Saving to {request.output_dir}")
+        self.alignment_process.setArguments(request.arguments())
         self.alignment_process.start()
-
-    def _refine_selected_region(self) -> None:
-        preview, roi = self._preview, self._roi
-        if preview is None or preview.aligned_source is None or roi is None or self._alignment_output is not None:
-            return
-        base = preview.run.result_dir
-        child = base.with_name(f"{base.name}-roi-refined")
-        output, index = child, 2
-        while os.path.lexists(output):
-            output = child.with_name(f"{child.name}-{index}")
-            index += 1
-        arguments = [
-            "-m", "geometry_aligner.viewer.refine_region",
-            "--result-dir", str(base), "--output-dir", str(output),
-            "--source", str(preview.source.path), "--target", str(preview.target.path),
-            "--roi", json.dumps(asdict(roi)),
-        ]
-        self._start_alignment_process(output, arguments, f"Refining translation in ROI · {output.name} …")
 
     def _alignment_process_error(self, error: QProcess.ProcessError) -> None:
         if error == QProcess.ProcessError.FailedToStart:
@@ -287,12 +258,7 @@ class ComparisonWindow(QMainWindow):
                 else f"The aligner exited with code {code}."
             )
             self.run_status.setText(f"Alignment failed\n{detail}")
-            if self._preview is None:
-                self.after_title.setText("After alignment unavailable")
-            else:
-                self.rerun_button.setEnabled(True)
-                self.stats_panel.roi_controls.setEnabled(bool(self.before_actors.get("target")))
-                self._sync_region_refinement()
+            self.after_title.setText("After alignment unavailable")
 
     def _choose_run(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Open alignment result folder",
@@ -324,7 +290,6 @@ class ComparisonWindow(QMainWindow):
         self._close_roi_editor()
         self.rerun_button.setEnabled(False)
         self.stats_panel.roi_controls.setEnabled(False)
-        self.stats_panel.refine_button.hide()
         self.displayed_result_dir = None
         self._missing_scan = None
         self.relink_button.hide()
@@ -354,8 +319,6 @@ class ComparisonWindow(QMainWindow):
             return
         if run is not None:
             status = f"{run.status.capitalize()}  ·  {run.result_dir}"
-            if run.report.get("regional_refinement"):
-                status += "\nROI translation refinement"
             if run.reasons:
                 status += "\n" + "\n".join(run.reasons)
             self.run_status.setText(status)
@@ -376,15 +339,6 @@ class ComparisonWindow(QMainWindow):
         self._preview = outcome
         self.rerun_button.setEnabled(True)
         self.stats_panel.roi_controls.setEnabled(bool(self.before_actors.get("target")))
-        region = outcome.run.report.get("regional_refinement")
-        if isinstance(region, dict) and outcome.aligned_source is not None:
-            try:
-                self._roi = MetricROI.from_dict(region["roi"])
-            except (KeyError, TypeError, ValueError):
-                pass
-            else:
-                self._close_roi_editor()
-                self._draw_roi(self._roi)
         metrics = outcome.run.report["after"] or outcome.run.report["before"]
         self._calculate_statistics(cutoff_m=metrics["cutoff_m"] if metrics else .045)
 
@@ -421,7 +375,6 @@ class ComparisonWindow(QMainWindow):
                 padded.extend((lo - pad, hi + pad))
             roi = MetricROI(tuple(padded))
         self.stats_panel.roi_controls.begin_edit(roi)
-        self.stats_panel.refine_button.hide()
         self._draw_roi(None)
         if self.plotter.iren is not None:
             self.plotter.subplot(0, 1 if self.after_actors else 0)
@@ -454,14 +407,6 @@ class ComparisonWindow(QMainWindow):
             self._roi_widget = None
             self.plotter.clear_box_widgets()
         self.stats_panel.roi_controls.finish_edit(self._roi is not None)
-        self._sync_region_refinement()
-
-    def _sync_region_refinement(self) -> None:
-        preview = self._preview
-        self.stats_panel.refine_button.setVisible(
-            preview is not None and preview.aligned_source is not None
-            and self._roi is not None and self._alignment_output is None,
-        )
 
     def _cancel_roi_edit(self) -> None:
         self._close_roi_editor()
