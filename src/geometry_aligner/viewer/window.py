@@ -1,5 +1,7 @@
 """Qt alignment controls and linked VTK comparison viewports."""
 
+import json
+import os
 from pathlib import Path
 import sys
 
@@ -14,6 +16,7 @@ from pyvistaqt import QtInteractor
 from ..results import SavedRun, read_result
 from .alignment import AlignmentDialog, AlignmentRequest
 from .model import CloudSample, ComparisonPreview, ScanPreviewError, load_preview
+from .point_pairs import PointPairsDialog
 from .statistics import ComparisonStatistics, MetricROI, compare_preview
 from .stats_panel import ComparisonStatsPanel
 
@@ -141,6 +144,10 @@ class ComparisonWindow(QMainWindow):
         self.rerun_button.setEnabled(False)
         self.rerun_button.clicked.connect(self._choose_rerun)
         toolbar.addWidget(self.rerun_button)
+        self.manual_button = QPushButton("Manual point pairs…")
+        self.manual_button.setEnabled(False)
+        self.manual_button.clicked.connect(self._choose_point_pairs)
+        toolbar.addWidget(self.manual_button)
         self.open_button = QPushButton("Open result folder…")
         self.open_button.clicked.connect(self._choose_run)
         toolbar.addWidget(self.open_button)
@@ -228,12 +235,40 @@ class ComparisonWindow(QMainWindow):
 
     def _start_alignment(self, request: AlignmentRequest) -> None:
         self._clear_preview()
-        self._alignment_output = request.output_dir
-        self.align_button.setEnabled(False)
-        self.open_button.setEnabled(False)
-        self.run_status.setText(f"Aligning {request.source.name} → {request.target.name} …")
         self.scan_details.setText(f"Saving to {request.output_dir}")
-        self.alignment_process.setArguments(request.arguments())
+        self._start_alignment_process(request.output_dir, request.arguments(),
+                                      f"Aligning {request.source.name} → {request.target.name} …")
+
+    def _choose_point_pairs(self) -> None:
+        preview = self._preview
+        if preview is None:
+            return
+        dialog = PointPairsDialog(self, preview, off_screen=self.plotter.iren is None)
+        if not dialog.exec():
+            return
+        base = preview.run.result_dir
+        stem = f"{base.name}-manual"
+        output, index = base.with_name(stem), 2
+        while os.path.lexists(output):
+            output = base.with_name(f"{stem}-{index}")
+            index += 1
+        arguments = [
+            "-m", "geometry_aligner.manual_pairs", "--result-dir", str(base),
+            "--source", str(preview.source.path), "--target", str(preview.target.path),
+            "--output-dir", str(output),
+            "--pairs-json", json.dumps([left.tolist() + right.tolist() for left, right in dialog.pairs]),
+        ]
+        self._start_alignment_process(output, arguments, f"Fitting manual point pairs · {output.name} …")
+
+    def _start_alignment_process(self, output: Path, arguments: list[str], message: str) -> None:
+        self._alignment_output = output
+        self.align_button.setEnabled(False)
+        self.rerun_button.setEnabled(False)
+        self.manual_button.setEnabled(False)
+        self.open_button.setEnabled(False)
+        self.stats_panel.roi_controls.setEnabled(False)
+        self.run_status.setText(message)
+        self.alignment_process.setArguments(arguments)
         self.alignment_process.start()
 
     def _alignment_process_error(self, error: QProcess.ProcessError) -> None:
@@ -258,7 +293,12 @@ class ComparisonWindow(QMainWindow):
                 else f"The aligner exited with code {code}."
             )
             self.run_status.setText(f"Alignment failed\n{detail}")
-            self.after_title.setText("After alignment unavailable")
+            if self._preview is None:
+                self.after_title.setText("After alignment unavailable")
+            else:
+                self.rerun_button.setEnabled(True)
+                self.manual_button.setEnabled({"source", "target"} <= self.before_actors.keys())
+                self.stats_panel.roi_controls.setEnabled(bool(self.before_actors.get("target")))
 
     def _choose_run(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Open alignment result folder",
@@ -289,6 +329,7 @@ class ComparisonWindow(QMainWindow):
         self._roi = None
         self._close_roi_editor()
         self.rerun_button.setEnabled(False)
+        self.manual_button.setEnabled(False)
         self.stats_panel.roi_controls.setEnabled(False)
         self.displayed_result_dir = None
         self._missing_scan = None
@@ -319,6 +360,8 @@ class ComparisonWindow(QMainWindow):
             return
         if run is not None:
             status = f"{run.status.capitalize()}  ·  {run.result_dir}"
+            if run.report.get("manual_point_pairs"):
+                status += "\nManual point-pair alignment"
             if run.reasons:
                 status += "\n" + "\n".join(run.reasons)
             self.run_status.setText(status)
@@ -338,6 +381,7 @@ class ComparisonWindow(QMainWindow):
         self._display_preview(outcome)
         self._preview = outcome
         self.rerun_button.setEnabled(True)
+        self.manual_button.setEnabled({"source", "target"} <= self.before_actors.keys())
         self.stats_panel.roi_controls.setEnabled(bool(self.before_actors.get("target")))
         metrics = outcome.run.report["after"] or outcome.run.report["before"]
         self._calculate_statistics(cutoff_m=metrics["cutoff_m"] if metrics else .045)

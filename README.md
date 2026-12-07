@@ -129,6 +129,21 @@ Click **Align scans…** to choose a source PLY, a reference PLY, and the folder
 
 Click **Rerun alignment…** on an open result to reuse its scans and saved settings. You can change the input units, GeDi checkpoint, working voxel size, descriptor radius, TEASER++ noise bound, keypoint cap, CUDA batch size, or sampling seed. Each rerun saves to a new result folder.
 
+Click **Manual point pairs…** on an open result to align by landmarks. Right-click a point in **Source**, then right-click the same physical feature in **Reference**. Pick at least three non-collinear pairs. Use four or more well-separated landmarks for a better check on the fit. **Align and save** applies one rigid rotation and translation to the full source at the saved scale, checks whole-scan overlap, and opens a new result.
+
+For scripted use, supply a CSV with six columns in this order. The header is optional.
+
+```csv
+source_x_m,source_y_m,source_z_m,target_x_m,target_y_m,target_z_m
+```
+
+Coordinates are in meters as displayed before the manual fit. For an accepted run, use the already aligned source coordinates. For an unverified run, use the original source coordinates converted to meters using the saved factor. Reference coordinates use the saved reference factor in either case. The new report records the selected pairs and their residuals.
+
+~~~powershell
+python -m geometry_aligner.manual_pairs --result-dir results/pair-01 `
+    --pairs landmarks.csv --output-dir results/pair-01-manual
+~~~
+
 To review an existing run, click **Open result folder…** and choose the folder containing `report.json`. Saved runs can be viewed without the CUDA registration backends. Both views use meters and share a camera and the same target points. Drag to orbit, middle-drag to pan, scroll to zoom, or use **Reset to target**. Adjust point size and scan visibility in the toolbar, and select **Original RGB** to see the captured colors.
 
 The viewer displays a reproducible spatial preview with at most 500,000 points per cloud. It reuses the same source vertices on both sides. Unverified runs show their diagnostic and the before view when the scans are available. If a scan has moved, use **Locate source scan…** or **Locate target scan…** to relink it for the current review. The viewer checks the SHA-256 of both scans against the saved report, including relinked files. A renamed file with identical content works. For older reports, the viewer checks any stored vertex counts and displays a warning when a relink cannot be verified by content.

@@ -125,6 +125,8 @@ def publish_result(
         }
         if outcome.unit_selection is not None:
             report["unit_selection"] = outcome.unit_selection
+        if outcome.manual_point_pairs is not None:
+            report["manual_point_pairs"] = outcome.manual_point_pairs
         _write_json(stage / "report.json", report)
         for role, path in scan_paths.items():
             identities[role].assert_unchanged(path)

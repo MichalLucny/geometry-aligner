@@ -433,3 +433,38 @@ def test_align_button_runs_background_process_and_opens_result(
         _wait_for(lambda: window.displayed_result_dir == output)
         assert window.before_actors
         assert bool(window.after_actors) == (exit_code == 0)
+
+
+def test_manual_point_pairs_button_runs_alignment_and_opens_result(saved_pair, window, monkeypatch):
+    from geometry_aligner.viewer.point_pairs import PointPairsDialog
+
+    original = saved_pair[0]
+    original_report = (original / "report.json").read_bytes()
+
+    def pick_landmarks(dialog):
+        source, target = [actor.mapper.dataset.points for actor in dialog._actors]
+        dialog._record_pick(1, target[0])
+        assert not dialog.pairs and dialog.pending is None
+        dialog._record_pick(0, source[0])
+        dialog.undo.click()
+        assert dialog.pending is None
+        for left, right in zip(source, target):
+            dialog._record_pick(0, left)
+            dialog._record_pick(1, right)
+        assert dialog.save.isEnabled()
+        for side, renderer in enumerate(dialog.plotter.renderers):
+            assert f"landmarks-{side}-labels" in renderer.actors
+        dialog.save.click()
+        return dialog.result()
+
+    monkeypatch.setattr(PointPairsDialog, "exec", pick_landmarks)
+    window.open_run(original)
+    _wait_for(window.manual_button.isEnabled)
+    window.manual_button.click()
+    assert not window.manual_button.isEnabled()
+    output = original.with_name("accepted-manual")
+    _wait_for(lambda: window.displayed_result_dir == output)
+    result = read_result(output)
+    assert result.report["manual_point_pairs"]["pair_rmse_m"] < 1e-10
+    assert len(result.report["manual_point_pairs"]["pairs_m"]) == 3
+    assert (original / "report.json").read_bytes() == original_report
