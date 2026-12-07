@@ -66,6 +66,7 @@ class RegistrationOutcome:
     refined_metrics: PoseMetrics | None = None
     scan_identities: dict[str, PlyIdentity] = field(default_factory=dict)
     unit_selection: dict | None = None
+    regional_refinement: dict | None = None
 
 
 @contextmanager

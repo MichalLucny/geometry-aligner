@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
@@ -38,7 +39,10 @@ class DescribedCloud:
     descriptors: NDArray[np.float32]
 
 
-def prepare_cloud(path: Path, *, unit_factor: float, voxel_size_m: float) -> WorkingCloud:
+def prepare_cloud(
+    path: Path, *, unit_factor: float, voxel_size_m: float,
+    select: Callable[[NDArray[np.float64]], NDArray[np.float64]] | None = None,
+) -> WorkingCloud:
     """Stream points into metric voxels and return their centroids in voxel order."""
     if not np.isfinite(unit_factor) or unit_factor <= 0:
         raise ValueError("unit_factor must be positive and finite")
@@ -63,6 +67,10 @@ def prepare_cloud(path: Path, *, unit_factor: float, voxel_size_m: float) -> Wor
 
         with np.errstate(over="ignore"):
             xyz = finite * unit_factor
+            if select is not None:
+                xyz = select(xyz)
+            if not len(xyz):
+                continue
             keys = np.floor(xyz / voxel_size_m)
         if not np.isfinite(keys).all():
             raise ValueError("coordinates exceed the metric voxel range")

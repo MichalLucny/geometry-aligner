@@ -1,7 +1,7 @@
 """Before-and-after comparison statistics for the desktop viewer."""
 
 from PySide6.QtCore import QLocale, Qt, Slot
-from PySide6.QtWidgets import QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout
+from PySide6.QtWidgets import QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 from .roi_controls import RoiControls
 from .statistics import ComparisonStatistics
@@ -44,6 +44,10 @@ class ComparisonStatsPanel(QFrame):
         layout.addWidget(self.status)
         self.roi_controls = RoiControls()
         layout.addWidget(self.roi_controls)
+        self.refine_button = QPushButton("Refine translation in ROI")
+        self.refine_button.setToolTip("Fit the selected shared area and save a new result folder.")
+        self.refine_button.hide()
+        layout.addWidget(self.refine_button)
 
         cutoff_row = QHBoxLayout()
         cutoff_label = QLabel("F-score cutoff")
