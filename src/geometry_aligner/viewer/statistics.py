@@ -1,7 +1,8 @@
 """Reproducible nearest-neighbor and PointSSIM statistics for a viewer preview."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import ceil, remainder
+from operator import index
 from warnings import catch_warnings, filterwarnings
 
 import numpy as np
@@ -96,8 +97,12 @@ class PoseStatistics:
 @dataclass(frozen=True)
 class SharedVoxelCoverage:
     voxel_size_m: float
+    neighbor_cells: int
     source_fraction: float | None
     target_fraction: float | None
+    before_source_rows: np.ndarray = field(compare=False, repr=False)
+    target_rows: np.ndarray = field(compare=False, repr=False)
+    after_source_rows: np.ndarray | None = field(compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -119,17 +124,19 @@ def _sample_rows(count: int, limit: int) -> slice | np.ndarray:
 
 
 def _shared_voxel_masks(
-    source: np.ndarray, target: np.ndarray, voxel_size_m: float,
+    source: np.ndarray, target: np.ndarray, voxel_size_m: float, neighbor_cells: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     if not np.isfinite(voxel_size_m) or voxel_size_m <= 0:
         raise ValueError("Shared voxel size must be positive and finite.")
+    if index(neighbor_cells) < 0:
+        raise ValueError("Shared voxel neighborhood must be nonnegative.")
     with np.errstate(over="raise", invalid="raise"):
         source_cells, source_inverse = np.unique(np.floor(source / voxel_size_m), axis=0, return_inverse=True)
         target_cells, target_inverse = np.unique(np.floor(target / voxel_size_m), axis=0, return_inverse=True)
 
     def supported(cells, other_cells, inverse):
-        # Integer cell coordinates and Chebyshev distance include all 26 adjacent cells.
-        distance, _ = cKDTree(other_cells).query(cells, p=np.inf, distance_upper_bound=1.5)
+        # Chebyshev distance gives the neighborhood radius in each grid axis.
+        distance, _ = cKDTree(other_cells).query(cells, p=np.inf, distance_upper_bound=neighbor_cells + .5)
         return np.isfinite(distance[inverse])
 
     return (supported(source_cells, target_cells, source_inverse),
@@ -137,32 +144,38 @@ def _shared_voxel_masks(
 
 
 def _comparison_points(
-    preview: ComparisonPreview, roi: MetricROI | None, shared_voxel_m: float | None,
+    preview: ComparisonPreview, roi: MetricROI | None, shared_voxel_m: float | None, neighbor_cells: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, SharedVoxelCoverage | None]:
     source, target = preview.source.xyz_m, preview.target.xyz_m
     aligned = preview.aligned_source.xyz_m if preview.aligned_source is not None else None
-    if roi is not None:
-        target = target[roi.rows(target)]
-    coverage = None
-    if shared_voxel_m is not None:
-        # Anchor overlap in the aligned pose and carry the selected source identities back.
-        anchor = aligned if aligned is not None else source
-        scope = roi.rows(anchor) if roi is not None else slice(None)
-        anchor = anchor[scope]
-        source_mask, target_mask = _shared_voxel_masks(anchor, target, shared_voxel_m)
-        coverage = SharedVoxelCoverage(
-            shared_voxel_m,
-            float(source_mask.mean()) if source_mask.size else None,
-            float(target_mask.mean()) if target_mask.size else None,
-        )
-        source, target = source[scope][source_mask], target[target_mask]
-        if aligned is not None:
-            aligned = anchor[source_mask]
-    elif roi is not None and aligned is not None:
-        aligned = aligned[roi.rows(aligned)]
-    if roi is not None and (shared_voxel_m is None or aligned is not None):
-        source = source[roi.rows(source)]
-    return source, target, aligned, coverage
+    if shared_voxel_m is None:
+        if roi is not None:
+            source, target = source[roi.rows(source)], target[roi.rows(target)]
+            if aligned is not None:
+                aligned = aligned[roi.rows(aligned)]
+        return source, target, aligned, None
+
+    # Anchor overlap in the aligned pose and carry the selected source identities back.
+    anchor = aligned if aligned is not None else source
+    source_scope = roi.rows(anchor) if roi is not None else np.arange(len(anchor))
+    target_scope = roi.rows(target) if roi is not None else np.arange(len(target))
+    source_mask, target_mask = _shared_voxel_masks(
+        anchor[source_scope], target[target_scope], shared_voxel_m, neighbor_cells,
+    )
+    source_rows, target_rows = source_scope[source_mask], target_scope[target_mask]
+    after_rows = None
+    if aligned is not None:
+        after_rows = source_rows
+        aligned = aligned[after_rows]
+        if roi is not None:
+            source_rows = source_rows[roi.rows(source[source_rows])]
+    coverage = SharedVoxelCoverage(
+        shared_voxel_m, neighbor_cells,
+        float(source_mask.mean()) if source_mask.size else None,
+        float(target_mask.mean()) if target_mask.size else None,
+        source_rows, target_rows, after_rows,
+    )
+    return source[source_rows], target[target_rows], aligned, coverage
 
 
 def _pointssim_geometry(tree: cKDTree, k: int) -> np.ndarray | None:
@@ -214,12 +227,12 @@ def _compare_pose(
 
 def compare_preview(
     preview: ComparisonPreview, *, max_points: int = MAX_STATS_POINTS, roi: MetricROI | None = None,
-    shared_voxel_m: float | None = None,
+    shared_voxel_m: float | None = None, neighbor_cells: int = 1,
 ) -> ComparisonStatistics:
     """Compare bounded samples, selecting points in the fixed scene box for each pose."""
     if max_points < 1:
         raise ValueError("max_points must be positive")
-    source_xyz, target_xyz, aligned_xyz, coverage = _comparison_points(preview, roi, shared_voxel_m)
+    source_xyz, target_xyz, aligned_xyz, coverage = _comparison_points(preview, roi, shared_voxel_m, neighbor_cells)
     source = cKDTree(source_xyz[_sample_rows(len(source_xyz), max_points)])
     target = cKDTree(target_xyz[_sample_rows(len(target_xyz), max_points)])
     k = min(POINTSSIM_NEIGHBORS, source.n, target.n)

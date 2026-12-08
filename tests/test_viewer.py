@@ -135,6 +135,60 @@ def test_shared_voxel_checkbox_recalculates_metrics_and_keeps_fscore_cutoff(save
     assert panel.cutoff.value() == 20.
 
 
+def test_voxel_controls_and_discarded_display_share_the_metric_selection(saved_pair, window):
+    run = read_result(saved_pair[0])
+    xyz = [[.1, -.2, .3], [.1, .8, .3], [-1.947, -.2, .3]]
+    make_ply(run.target_path, xyz, np.zeros((3, 3), dtype=np.uint8), kind="double")
+    window.open_run(saved_pair[0])
+    panel = window.stats_panel
+    _wait_for(lambda: panel.cutoff.isEnabled())
+    assert window.after_actors["source"].mapper.dataset.n_points == 3
+    panel.shared_voxels.click()
+    _wait_for(lambda: "Source 66.7% · Reference 66.7%" in panel.status.text())
+    assert window.after_actors["source"].mapper.dataset.n_points == 2
+    discarded = window.plotter.renderers[1].actors["discarded-source"]
+    assert discarded.mapper.dataset.n_points == 1
+    assert not discarded.visibility
+    panel.show_discarded.click()
+    assert discarded.visibility
+    assert panel.cutoff.isEnabled()
+    window.source_visible.click()
+    assert not discarded.visibility
+    window.source_visible.click()
+    assert discarded.visibility
+    panel.neighbor_cells.setValue(4)
+    _wait_for(lambda: "Source 100.0% · Reference 100.0%" in panel.status.text())
+    assert window.after_actors["source"].mapper.dataset.n_points == 3
+    panel.neighbor_cells.setValue(1)
+    panel.voxel_size.setValue(100.)
+    _wait_for(lambda: "100 mm grid" in panel.status.text())
+    assert window.after_actors["source"].mapper.dataset.n_points == 3
+    panel.shared_voxels.click()
+    _wait_for(lambda: panel.cutoff.isEnabled())
+    assert "discarded-source" not in window.plotter.renderers[1].actors
+    assert window.after_actors["source"].mapper.dataset.n_points == 3
+
+
+def test_no_shared_voxels_can_still_display_discarded_points(saved_pair, window):
+    run = read_result(saved_pair[0])
+    xyz = [[10., 10., 10.], [10., 11., 10.], [10., 10., 11.]]
+    make_ply(run.target_path, xyz, np.zeros((3, 3), dtype=np.uint8), kind="double")
+    window.open_run(saved_pair[0])
+    panel = window.stats_panel
+    _wait_for(lambda: panel.cutoff.isEnabled())
+    panel.shared_voxels.click()
+    _wait_for(lambda: "No shared occupied voxels." in panel.status.text())
+    assert not panel.cutoff.isEnabled()
+    assert not window.after_actors["source"].visibility
+    assert not window.after_actors["target"].visibility
+    panel.show_discarded.click()
+    for role in ("source", "target"):
+        assert window.plotter.renderers[1].actors[f"discarded-{role}"].visibility
+    panel.shared_voxels.click()
+    _wait_for(lambda: panel.cutoff.isEnabled())
+    assert all(actor.visibility for actor in window.after_actors.values())
+
+
 def test_metric_roi_rotation_changes_the_sample_and_the_outline(saved_pair, window):
     window.open_run(saved_pair[0])
     panel = window.stats_panel

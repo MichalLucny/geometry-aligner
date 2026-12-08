@@ -1,7 +1,9 @@
 """Before-and-after comparison statistics for the desktop viewer."""
 
 from PySide6.QtCore import QLocale, Qt, Slot
-from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout
+from PySide6.QtWidgets import (
+    QCheckBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QSpinBox, QVBoxLayout, QWidget,
+)
 
 from .roi_controls import RoiControls
 from .statistics import ComparisonStatistics
@@ -44,9 +46,39 @@ class ComparisonStatsPanel(QFrame):
         layout.addWidget(self.status)
         self.shared_voxels = QCheckBox("Shared occupied voxels")
         self.shared_voxels.setToolTip(
-            "Score points in cells that both scans occupy, allowing one neighboring cell.",
+            "Score points where the scans occupy the same or neighboring grid cells.",
         )
         layout.addWidget(self.shared_voxels)
+        voxel_controls = QWidget()
+        voxel_controls.hide()
+        self.shared_voxels.toggled.connect(voxel_controls.setVisible)
+        voxel_layout = QGridLayout(voxel_controls)
+        voxel_layout.setContentsMargins(0, 0, 0, 0)
+        voxel_label = QLabel("Voxel size")
+        self.voxel_size = QDoubleSpinBox()
+        self.voxel_size.setLocale(QLocale.c())
+        self.voxel_size.setDecimals(3)
+        self.voxel_size.setRange(0., 1e9)
+        self.voxel_size.setSpecialValueText("Run default")
+        self.voxel_size.setSuffix(" mm")
+        self.voxel_size.setKeyboardTracking(False)
+        self.voxel_size.setToolTip("Run default uses the saved working voxel size.")
+        voxel_label.setBuddy(self.voxel_size)
+        voxel_layout.addWidget(voxel_label, 0, 0)
+        voxel_layout.addWidget(self.voxel_size, 1, 0)
+        neighbor_label = QLabel("Neighbor cells")
+        self.neighbor_cells = QSpinBox()
+        self.neighbor_cells.setRange(0, 100)
+        self.neighbor_cells.setValue(1)
+        self.neighbor_cells.setKeyboardTracking(False)
+        self.neighbor_cells.setToolTip("Number of neighboring cells allowed along each axis. Zero requires the same cell.")
+        neighbor_label.setBuddy(self.neighbor_cells)
+        voxel_layout.addWidget(neighbor_label, 0, 1)
+        voxel_layout.addWidget(self.neighbor_cells, 1, 1)
+        self.show_discarded = QCheckBox("Show discarded points")
+        self.show_discarded.setToolTip("Draw excluded preview points in muted colors.")
+        voxel_layout.addWidget(self.show_discarded, 2, 0, 1, 2)
+        layout.addWidget(voxel_controls)
         self.roi_controls = RoiControls()
         layout.addWidget(self.roi_controls)
 
@@ -111,7 +143,9 @@ class ComparisonStatsPanel(QFrame):
         coverage = stats.shared_coverage
         if coverage is not None:
             pose = " · before pose" if stats.after_source_count is None else ""
-            summary.append(f"Shared voxels · {coverage.voxel_size_m * 1000:g} mm grid{pose}")
+            cells = coverage.neighbor_cells
+            neighborhood = "same cell" if not cells else f"±{cells} {'cell' if cells == 1 else 'cells'}"
+            summary.append(f"Shared voxels · {coverage.voxel_size_m * 1000:g} mm grid · {neighborhood}{pose}")
             source = "—" if coverage.source_fraction is None else f"{coverage.source_fraction:.1%}"
             reference = "—" if coverage.target_fraction is None else f"{coverage.target_fraction:.1%}"
             summary.append(f"Retained   Source {source} · Reference {reference}")

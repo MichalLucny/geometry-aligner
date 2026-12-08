@@ -109,6 +109,28 @@ def test_shared_voxels_apply_roi_and_use_before_when_no_pose_is_available():
     assert no_overlap.shared_coverage.target_fraction == 0.
 
 
+def test_shared_voxel_parameters_and_display_rows_use_the_same_selection():
+    from geometry_aligner.viewer.statistics import MetricROI, compare_preview
+
+    source, aligned = _cloud([-1., .1, 2.9, 8.]), _cloud([0., 1.1, 3.9, 9.])
+    target = _cloud([-.1, 1.3, 5.2, 20.])
+    roi = MetricROI((-.2, 7., -.1, .1, -.1, .1))
+    preview = ComparisonPreview(None, source, target, aligned)
+    exact = compare_preview(preview, roi=roi, shared_voxel_m=1., neighbor_cells=0)
+    np.testing.assert_array_equal(exact.shared_coverage.before_source_rows, [1])
+    np.testing.assert_array_equal(exact.shared_coverage.after_source_rows, [1])
+    np.testing.assert_array_equal(exact.shared_coverage.target_rows, [1])
+    adjacent = compare_preview(preview, roi=roi, shared_voxel_m=1., neighbor_cells=1, max_points=1)
+    np.testing.assert_array_equal(adjacent.shared_coverage.before_source_rows, [1])
+    np.testing.assert_array_equal(adjacent.shared_coverage.after_source_rows, [0, 1])
+    np.testing.assert_array_equal(adjacent.shared_coverage.target_rows, [0, 1])
+    assert adjacent.after_source_count == 1
+    wide = compare_preview(preview, roi=roi, shared_voxel_m=1., neighbor_cells=2)
+    np.testing.assert_array_equal(wide.shared_coverage.before_source_rows, [1, 2])
+    np.testing.assert_array_equal(wide.shared_coverage.after_source_rows, [0, 1, 2])
+    np.testing.assert_array_equal(wide.shared_coverage.target_rows, [0, 1, 2])
+
+
 def test_roi_crops_each_pose_before_sampling_and_excludes_outside_neighbors():
     from geometry_aligner.viewer.statistics import MetricROI, compare_preview
 

@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 import sys
 
+import numpy as np
 from PySide6.QtCore import QObject, QProcess, QRunnable, Qt, QThreadPool, Signal, Slot
 from PySide6.QtWidgets import (
-    QCheckBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QPushButton, QSpinBox,
+    QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton, QScrollArea, QSpinBox,
     QVBoxLayout, QWidget,
 )
 import pyvista as pv
@@ -19,11 +20,12 @@ from ..results import SavedRun, read_result
 from .alignment import AlignmentDialog, AlignmentRequest
 from .model import CloudSample, ComparisonPreview, ScanPreviewError, load_preview
 from .point_pairs import PointPairsDialog
-from .statistics import ComparisonStatistics, MetricROI, compare_preview
+from .statistics import ComparisonStatistics, MetricROI, SharedVoxelCoverage, compare_preview
 from .stats_panel import ComparisonStatsPanel
 
 
 _CLOUD_COLORS = {"source": "#f0ac62", "target": "#63c9e8"}
+_DISCARDED_COLORS = {"source": "#806147", "target": "#3e6576"}
 _ROI_COLOR = "#e1c2ff"
 _ROI_ACTOR = "metric-roi"
 _STYLE = """
@@ -40,6 +42,7 @@ QPushButton:disabled { color: #8290a1; }
 QPushButton[primary="true"] { background: #175674; border-color: #428aa7; }
 QPushButton[primary="true"]:hover { background: #216c8d; }
 QFrame#comparisonStats { background: #202b39; border: 1px solid #405065; border-radius: 4px; }
+QScrollArea#statsScroll, QWidget#statsScrollViewport { background: #19212c; }
 """
 
 
@@ -72,17 +75,21 @@ class _StatisticsSignals(QObject):
 class _CalculateStatistics(QRunnable):
     def __init__(
         self, request: int, preview: ComparisonPreview, roi: MetricROI | None, shared_voxel_m: float | None,
+        neighbor_cells: int,
     ):
         super().__init__()
         self.request = request
         self.preview = preview
         self.roi = roi
         self.shared_voxel_m = shared_voxel_m
+        self.neighbor_cells = neighbor_cells
         self.signals = _StatisticsSignals()
 
     def run(self) -> None:
         try:
-            result = compare_preview(self.preview, roi=self.roi, shared_voxel_m=self.shared_voxel_m)
+            result = compare_preview(
+                self.preview, roi=self.roi, shared_voxel_m=self.shared_voxel_m, neighbor_cells=self.neighbor_cells,
+            )
         except (ValueError, FloatingPointError, MemoryError) as error:
             result = error
         self.signals.finished.emit(self.request, result)
@@ -132,6 +139,8 @@ class ComparisonWindow(QMainWindow):
         self.load_pool.setMaxThreadCount(2)
         self.before_actors: dict[str, pv.Actor] = {}
         self.after_actors: dict[str, pv.Actor] = {}
+        self._full_cloud_data: tuple[dict[str, pv.PolyData], ...] = ({}, {})
+        self._discarded_actors: tuple[dict[str, pv.Actor], ...] = ({}, {})
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -203,13 +212,24 @@ class ComparisonWindow(QMainWindow):
         review.addLayout(viewports, 1)
         self.stats_panel = ComparisonStatsPanel()
         self.stats_panel.shared_voxels.toggled.connect(lambda _: self._calculate_statistics())
+        self.stats_panel.voxel_size.valueChanged.connect(lambda _: self._calculate_statistics())
+        self.stats_panel.neighbor_cells.valueChanged.connect(lambda _: self._calculate_statistics())
+        self.stats_panel.show_discarded.toggled.connect(self._update_display)
         controls = self.stats_panel.roi_controls
         controls.edit_requested.connect(self._edit_roi)
         controls.draft_changed.connect(self._place_roi_widget)
         controls.applied.connect(self._apply_roi)
         controls.canceled.connect(self._cancel_roi_edit)
         controls.cleared.connect(lambda: self._apply_roi(None))
-        review.addWidget(self.stats_panel)
+        stats_scroll = QScrollArea()
+        stats_scroll.setObjectName("statsScroll")
+        stats_scroll.viewport().setObjectName("statsScrollViewport")
+        stats_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        stats_scroll.setWidgetResizable(True)
+        stats_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        stats_scroll.setWidget(self.stats_panel)
+        stats_scroll.setMinimumWidth(self.stats_panel.minimumWidth() + stats_scroll.verticalScrollBar().sizeHint().width())
+        review.addWidget(stats_scroll)
         comparisons = QHBoxLayout()
         viewports.addLayout(comparisons)
         for title, metrics in ((self.before_title, self.before_metrics),
@@ -348,6 +368,8 @@ class ComparisonWindow(QMainWindow):
         self.reset_button.setEnabled(False)
         self.before_actors.clear()
         self.after_actors.clear()
+        self._full_cloud_data = ({}, {})
+        self._discarded_actors = ({}, {})
         self.plotter.clear()
         self.plotter.render()
 
@@ -402,12 +424,17 @@ class ComparisonWindow(QMainWindow):
         if self.stats_panel.shared_voxels.isChecked():
             configuration = self._preview.run.report.get("configuration")
             size = configuration.get("voxel_size_m") if isinstance(configuration, dict) else None
-            shared_voxel_m = size if type(size) in (float, int) and isfinite(size) and size > 0 else (
+            default_size = size if type(size) in (float, int) and isfinite(size) and size > 0 else (
                 RegistrationConfig.voxel_size_m
             )
+            shared_voxel_m = self.stats_panel.voxel_size.value() / 1000 or default_size
             message = "Calculating shared-voxel statistics…"
+        elif any(self._discarded_actors):
+            self._display_shared_voxels(None)
         self.stats_panel.reset(message, cutoff_m=cutoff_m)
-        worker = _CalculateStatistics(self._request, self._preview, self._roi, shared_voxel_m)
+        worker = _CalculateStatistics(
+            self._request, self._preview, self._roi, shared_voxel_m, self.stats_panel.neighbor_cells.value(),
+        )
         worker.signals.finished.connect(self._finish_statistics, Qt.ConnectionType.QueuedConnection)
         self.load_pool.start(worker)
 
@@ -417,16 +444,20 @@ class ComparisonWindow(QMainWindow):
             return
         if isinstance(result, Exception):
             self.stats_panel.reset(f"Statistics unavailable. {result}")
+            if any(self._discarded_actors):
+                self._display_shared_voxels(None)
         else:
             self.stats_panel.show_statistics(result, roi_active=self._roi is not None)
+            if result.shared_coverage is not None:
+                self._display_shared_voxels(result.shared_coverage)
 
     def _edit_roi(self) -> None:
-        target = self.before_actors.get("target")
+        target = self._full_cloud_data[0].get("target")
         if target is None:
             return
         roi = self._roi
         if roi is None:
-            bounds = target.mapper.dataset.bounds
+            bounds = target.bounds
             padded = []
             for lo, hi in zip(bounds[::2], bounds[1::2]):
                 pad = max((hi - lo) * .001, abs(lo) * 1e-6, abs(hi) * 1e-6, 1e-6)
@@ -492,18 +523,25 @@ class ComparisonWindow(QMainWindow):
 
     def _display_preview(self, preview: ComparisonPreview) -> None:
         scan_details = (
-            f"Source  {preview.source.path.name}   ·   {len(preview.source.indices):,} displayed"
-            f"        Target  {preview.target.path.name}   ·   {len(preview.target.indices):,} displayed"
+            f"Source  {preview.source.path.name}   ·   {len(preview.source.indices):,} preview points"
+            f"        Target  {preview.target.path.name}   ·   {len(preview.target.indices):,} preview points"
         )
         self.scan_details.setText("\n".join((scan_details, *preview.warnings)))
         target = self._point_data(preview.target)
+        source = self._point_data(preview.source)
         self.plotter.subplot(0, 0)
-        self.before_actors = self._add_clouds(self._point_data(preview.source), target)
+        self.before_actors = self._add_clouds(source, target)
+        aligned = None
         if preview.aligned_source is None:
             self.after_title.setText("After alignment unavailable")
         else:
+            aligned = self._point_data(preview.aligned_source)
             self.plotter.subplot(0, 1)
-            self.after_actors = self._add_clouds(self._point_data(preview.aligned_source), target)
+            self.after_actors = self._add_clouds(aligned, target)
+        self._full_cloud_data = tuple(
+            {name: mesh for name, mesh in zip(("source", "target"), meshes) if mesh is not None}
+            for meshes in ((source, target), (aligned, target))
+        )
         self.reset_button.setEnabled(target is not None)
         self._reset_camera()
         self._update_display()
@@ -527,22 +565,58 @@ class ComparisonWindow(QMainWindow):
                 reset_camera=False, render=False,
             )
             actor.prop.color = _CLOUD_COLORS[name]
+            actor.mapper.update()
             actors[name] = actor
         return actors
 
+    def _display_shared_voxels(self, coverage: SharedVoxelCoverage | None) -> None:
+        source_rows = (None, None) if coverage is None else (coverage.before_source_rows, coverage.after_source_rows)
+        target_rows = None if coverage is None else coverage.target_rows
+        for column, (actors, full, discarded) in enumerate(zip(
+            (self.before_actors, self.after_actors), self._full_cloud_data, self._discarded_actors,
+        )):
+            self.plotter.subplot(0, column)
+            for name, actor in actors.items():
+                mesh = full[name]
+                rows = source_rows[column] if name == "source" else target_rows
+                old_discarded = discarded.pop(name, None)
+                if old_discarded is not None:
+                    self.plotter.renderer.remove_actor(old_discarded, render=False)
+                if rows is None or rows.size == mesh.n_points:
+                    actor.mapper.dataset = mesh
+                    actor.mapper.update()
+                    continue
+                kept = pv.PolyData(mesh.points[rows])
+                if rows.size:
+                    kept.point_data["RGB"] = mesh.point_data["RGB"][rows]
+                actor.mapper.dataset = kept
+                actor.mapper.update()
+                excluded = np.ones(mesh.n_points, dtype=bool)
+                excluded[rows] = False
+                discarded[name] = self.plotter.add_points(
+                    mesh.points[excluded], name=f"discarded-{name}", color=_DISCARDED_COLORS[name],
+                    pickable=False, lighting=False, reset_camera=False, render=False,
+                )
+        self._update_display()
+
     def _update_display(self) -> None:
         visible = {"source": self.source_visible.isChecked(), "target": self.target_visible.isChecked()}
+        point_size = self.point_size.value()
         for actors in (self.before_actors, self.after_actors):
             for name, actor in actors.items():
-                actor.visibility = visible[name]
-                actor.prop.point_size = self.point_size.value()
+                actor.visibility = visible[name] and actor.mapper.dataset.n_points > 0
+                actor.prop.point_size = point_size
                 actor.mapper.scalar_visibility = self.original_rgb.isChecked()
+        for actors in self._discarded_actors:
+            for name, actor in actors.items():
+                actor.visibility = visible[name] and self.stats_panel.show_discarded.isChecked()
+                actor.prop.point_size = max(1, point_size - 1)
         self.plotter.render()
 
     def _reset_camera(self) -> None:
         renderer = self.plotter.renderers[0]
-        target = self.before_actors.get("target")
-        bounds = target.mapper.dataset.bounds if target is not None else None
+        target = self._full_cloud_data[0].get("target")
+        bounds = target.bounds if target is not None else None
         renderer.view_isometric(bounds=bounds, render=False)
         self.plotter.render()
 
