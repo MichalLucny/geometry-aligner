@@ -419,7 +419,9 @@ def test_linked_views_share_camera_target_and_display_controls(saved_pair, windo
 
 
 def test_alignment_dialog_selects_paths_and_avoids_existing_results(saved_pair, window, tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QFileDialog
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QFileDialog
     from geometry_aligner.viewer.alignment import AlignmentDialog
 
     run = read_result(saved_pair[0])
@@ -438,11 +440,15 @@ def test_alignment_dialog_selects_paths_and_avoids_existing_results(saved_pair, 
     dialog.target_browse.click()
     dialog.destination_browse.click()
     dialog.name_field.setText("source-to-target")
-    dialog.accept()
+    dialog.show()
+    dialog.destination_browse.setFocus()
+    QApplication.processEvents()
+    QTest.keyClick(dialog.destination_browse, Qt.Key.Key_Return)
     assert dialog.request is None
     assert "already exists" in dialog.error_label.text()
     dialog.name_field.clear()
-    dialog.accept()
+    dialog.name_field.setFocus()
+    QTest.keyClick(dialog.name_field, Qt.Key.Key_Enter)
 
     assert dialog.request.source == run.source_path
     assert dialog.request.target == run.target_path
@@ -557,10 +563,18 @@ def test_manual_point_pairs_button_runs_alignment_and_opens_result(saved_pair, w
     original_report = (original / "report.json").read_bytes()
 
     def pick_landmarks(dialog):
+        for actor in dialog._actors:
+            assert actor.mapper.scalar_visibility
+            colors = actor.mapper.dataset.active_scalars
+            assert len(colors) == actor.mapper.dataset.n_points
+            assert np.ptp(colors) > 0
         source, target = [actor.mapper.dataset.points for actor in dialog._actors]
         dialog._record_pick(1, target[0])
         assert not dialog.pairs and dialog.pending is None
         dialog._record_pick(0, source[0])
+        dialog.point_size.setValue(8)
+        assert all(actor.prop.point_size == 8 for actor in dialog._actors)
+        np.testing.assert_array_equal(dialog.pending, source[0])
         dialog.undo.click()
         assert dialog.pending is None
         for left, right in zip(source, target):
@@ -583,3 +597,41 @@ def test_manual_point_pairs_button_runs_alignment_and_opens_result(saved_pair, w
     assert result.report["manual_point_pairs"]["pair_rmse_m"] < 1e-10
     assert len(result.report["manual_point_pairs"]["pairs_m"]) == 3
     assert (original / "report.json").read_bytes() == original_report
+
+
+def test_manual_picker_flags_rejected_pairs_and_can_remove_one(saved_pair, window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+
+    from geometry_aligner.manual_pairs import align_saved_point_pairs
+    from geometry_aligner.viewer.model import load_preview
+    from geometry_aligner.viewer.point_pairs import PointPairsDialog
+
+    run = read_result(saved_pair[0])
+    preview = load_preview(run)
+    source = np.insert(preview.aligned_source.xyz_m, 1, [.1, -.2, 1.3], axis=0)
+    target = np.insert(preview.target.xyz_m, 1, [.1, -.2, 1.8], axis=0)
+    output = tmp_path / "bad-pairs"
+    with pytest.raises(ValueError, match="Landmark pair 2.*45 mm"):
+        align_saved_point_pairs(run.result_dir, output, source, target)
+    assert not output.exists()
+
+    dialog = PointPairsDialog(window, preview, off_screen=True)
+    try:
+        for left, right in zip(source, target):
+            dialog._record_pick(0, left)
+            dialog._record_pick(1, right)
+        assert not dialog.save.isEnabled()
+        assert "Pair 2" in dialog.status.text()
+        assert "45 mm" in dialog.status.text()
+
+        def choose_pair(_parent, _title, _label, default, minimum, maximum):
+            assert (default, minimum, maximum) == (2, 1, 4)
+            return 2, True
+
+        monkeypatch.setattr(QInputDialog, "getInt", choose_pair)
+        dialog.remove_pair.click()
+        np.testing.assert_array_equal(np.asarray(dialog.pairs)[:, 0], preview.aligned_source.xyz_m)
+        np.testing.assert_array_equal(np.asarray(dialog.pairs)[:, 1], preview.target.xyz_m)
+        assert dialog.save.isEnabled()
+    finally:
+        dialog.reject()

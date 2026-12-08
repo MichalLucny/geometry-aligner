@@ -1,16 +1,36 @@
 """Pick corresponding landmarks on two independently navigable scans."""
 
 import numpy as np
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QDialog, QDialogButtonBox, QHBoxLayout, QInputDialog, QLabel, QPushButton, QSlider, QVBoxLayout,
+)
 import pyvista as pv
 from pyvistaqt import QtInteractor
 
-from ..manual_pairs import fit_point_pairs
-from ..transform import apply_pose
+from ..manual_pairs import fit_point_pairs, point_pair_cutoff_m, point_pair_residuals_m
 from .model import ComparisonPreview
 
 
 _NAMES = ("Source", "Reference")
+
+
+def _depth_scalars(points: np.ndarray) -> np.ndarray:
+    """Normalize depth along the scan's fitted plane normal for coloring."""
+    centered = points / (np.abs(points).max() or 1.0)
+    centered -= centered.mean(axis=0)
+    _, axes = np.linalg.eigh(centered.T @ centered)
+    normal = axes[:, 0]
+    direction = np.copysign(1, normal[np.argmax(np.abs(normal))])
+    depth = (centered @ normal) * direction
+    low, high = np.percentile(depth, (2, 98))
+    if np.isclose(low, high):
+        # A flat scan still needs visible landmarks within its plane.
+        depth = centered @ axes[:, -1]
+        low, high = np.percentile(depth, (2, 98))
+    if low == high:
+        return np.full(len(points), .5)
+    return np.interp(depth, (low, high), (0., 1.))
 
 
 class PointPairsDialog(QDialog):
@@ -20,10 +40,26 @@ class PointPairsDialog(QDialog):
         self.resize(1100, 670)
         self.pairs: list[tuple[np.ndarray, np.ndarray]] = []
         self.pending: np.ndarray | None = None
+        self._cutoff_m = point_pair_cutoff_m(preview.run.report)
+        self._worst_pair: int | None = None
 
         layout = QVBoxLayout(self)
+        controls = QHBoxLayout()
+        layout.addLayout(controls)
         self.instruction = QLabel()
-        layout.addWidget(self.instruction)
+        controls.addWidget(self.instruction, 1)
+        controls.addWidget(QLabel("Point size"))
+        self.point_size = QSlider(Qt.Orientation.Horizontal)
+        self.point_size.setAccessibleName("Point size for both scans")
+        self.point_size.setRange(1, 12)
+        self.point_size.setValue(3)
+        self.point_size.setFixedWidth(130)
+        controls.addWidget(self.point_size)
+        size_label = QLabel(str(self.point_size.value()))
+        size_label.setMinimumWidth(size_label.fontMetrics().horizontalAdvance("12"))
+        controls.addWidget(size_label)
+        self.point_size.valueChanged.connect(lambda value: size_label.setText(str(value)))
+        self.point_size.valueChanged.connect(self._set_point_size)
         titles = QHBoxLayout()
         layout.addLayout(titles)
         for title in _NAMES:
@@ -37,10 +73,14 @@ class PointPairsDialog(QDialog):
         layout.addWidget(self.plotter.interactor, 1)
         source = preview.aligned_source if preview.aligned_source is not None else preview.source
         self._actors = []
-        for role, (cloud, color) in enumerate(((source, "#f0ac62"), (preview.target, "#63c9e8"))):
+        for role, cloud in enumerate((source, preview.target)):
             self.plotter.subplot(0, role)
             mesh = pv.PolyData(cloud.xyz_m)
-            actor = self.plotter.add_points(mesh, color=color, point_size=3, lighting=False, render=False)
+            mesh["Depth"] = _depth_scalars(cloud.xyz_m)
+            actor = self.plotter.add_points(
+                mesh, scalars="Depth", cmap="turbo", clim=(0., 1.), show_scalar_bar=False,
+                point_size=self.point_size.value(), lighting=False, render=False,
+            )
             self._actors.append(actor)
             self.plotter.renderer.view_isometric(bounds=mesh.bounds, render=False)
         if self.plotter.iren is not None:
@@ -58,6 +98,9 @@ class PointPairsDialog(QDialog):
         self.undo = QPushButton("Undo last pick")
         self.undo.clicked.connect(self._undo)
         bottom.addWidget(self.undo)
+        self.remove_pair = QPushButton("Remove pair…")
+        self.remove_pair.clicked.connect(self._remove_pair)
+        bottom.addWidget(self.remove_pair)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.save = buttons.addButton("Align and save", QDialogButtonBox.ButtonRole.AcceptRole)
         self.save.setProperty("primary", True)
@@ -65,6 +108,11 @@ class PointPairsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         bottom.addWidget(buttons)
         self._update_picks()
+
+    def _set_point_size(self, size: int) -> None:
+        for actor in self._actors:
+            actor.prop.point_size = size
+        self.plotter.render()
 
     def _pick(self, point, picker) -> None:
         for role, actor in enumerate(self._actors):
@@ -94,6 +142,15 @@ class PointPairsDialog(QDialog):
             self.pairs.pop()
         self._update_picks()
 
+    def _remove_pair(self) -> None:
+        number, confirmed = QInputDialog.getInt(
+            self, "Remove landmark pair", "Pair number", self._worst_pair or len(self.pairs),
+            1, len(self.pairs),
+        )
+        if confirmed:
+            self.pairs.pop(number - 1)
+            self._update_picks()
+
     def _update_picks(self) -> None:
         expected = 0 if self.pending is None else 1
         self.instruction.setText(
@@ -101,31 +158,47 @@ class PointPairsDialog(QDialog):
             "Use distinct landmarks spread across the scene.",
         )
         self.undo.setEnabled(bool(self.pairs) or self.pending is not None)
+        self.remove_pair.setEnabled(bool(self.pairs))
         self.save.setEnabled(False)
+        self._worst_pair = None
+        pair_labels = [str(number) for number in range(1, len(self.pairs) + 1)]
         description = f"{len(self.pairs)} complete pairs"
         if len(self.pairs) < 3:
             description += " · At least 3 non-collinear pairs required"
-        elif self.pending is None:
+        else:
             left, right = np.asarray(self.pairs).transpose(1, 0, 2)
             try:
                 pose = fit_point_pairs(left, right)
             except ValueError as error:
                 description += f" · {error}"
             else:
-                residuals = np.linalg.norm(apply_pose(left, pose) - right, axis=1)
+                residuals = point_pair_residuals_m(left, right, pose)
                 rmse_mm = 1000 * np.sqrt(np.mean(residuals**2))
                 description += f" · Fit RMSE {rmse_mm:.2f} mm"
-                self.save.setEnabled(True)
+                flagged = np.flatnonzero(residuals > self._cutoff_m)
+                if flagged.size:
+                    worst = int(np.argmax(residuals))
+                    self._worst_pair = worst + 1
+                    description += (
+                        f" · Pair {worst + 1} is {residuals[worst] * 1000:.1f} mm apart"
+                        f" · Limit {self._cutoff_m * 1000:g} mm. Review flagged pairs."
+                    )
+                    for index in flagged:
+                        pair_labels[index] += f" · {residuals[index] * 1000:.1f} mm"
+                else:
+                    self.save.setEnabled(self.pending is None)
         self.status.setText(description)
         for role in range(2):
             name = f"landmarks-{role}"
             positions = [pair[role] for pair in self.pairs]
+            labels = pair_labels
             if role == 0 and self.pending is not None:
                 positions.append(self.pending)
+                labels = [*pair_labels, str(len(positions))]
             self.plotter.subplot(0, role)
             if positions:
                 self.plotter.add_point_labels(
-                    np.asarray(positions), [str(i) for i in range(1, len(positions) + 1)],
+                    np.asarray(positions), labels,
                     name=name, font_size=16, always_visible=True, pickable=False,
                     point_color="white", point_size=9, reset_camera=False, render=False,
                 )

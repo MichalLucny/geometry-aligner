@@ -4,6 +4,7 @@ import argparse
 import csv
 from dataclasses import MISSING, fields
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import sys
@@ -36,6 +37,21 @@ def fit_point_pairs(source: np.ndarray, target: np.ndarray) -> np.ndarray:
     return pose
 
 
+def point_pair_residuals_m(source: np.ndarray, target: np.ndarray, pose: np.ndarray) -> np.ndarray:
+    return np.linalg.norm(apply_pose(source, pose) - target, axis=1)
+
+
+def point_pair_cutoff_m(report: dict) -> float:
+    metrics = report["after"] or report["before"]
+    if metrics is not None:
+        return metrics["cutoff_m"]
+    configuration = report.get("configuration")
+    voxel_size = configuration.get("voxel_size_m") if isinstance(configuration, dict) else None
+    if type(voxel_size) not in (int, float) or not isfinite(voxel_size) or voxel_size <= 0:
+        voxel_size = RegistrationConfig.voxel_size_m
+    return 3 * voxel_size
+
+
 def read_point_pairs(path: Path) -> np.ndarray:
     with path.open(encoding="utf-8-sig", newline="") as stream:
         rows = [row for row in csv.reader(stream) if row]
@@ -62,7 +78,7 @@ def align_saved_point_pairs(
     run = read_result(result_dir)
     previous_pose = run.pose_m if run.pose_m is not None else np.eye(4)
     correction = fit_point_pairs(source_points_m, target_points_m)
-    residuals = np.linalg.norm(apply_pose(source_points_m, correction) - target_points_m, axis=1)
+    residuals = point_pair_residuals_m(source_points_m, target_points_m, correction)
 
     recorded = run.report.get("configuration")
     recorded = recorded if isinstance(recorded, dict) else {}
@@ -74,10 +90,13 @@ def align_saved_point_pairs(
         Path(recorded.get("checkpoint", "third_party/gedi/data/chkpts/3dmatch/chkpt.tar")),
         **settings,
     )
-    saved_metrics = run.report["after"] or run.report["before"]
-    cutoff = saved_metrics["cutoff_m"] if saved_metrics else 3 * config.voxel_size_m
-    if residuals.max() > cutoff:
-        raise ValueError(f"A landmark pair is more than {cutoff * 1000:g} mm apart after fitting. Check the picks.")
+    cutoff = point_pair_cutoff_m(run.report)
+    worst = int(np.argmax(residuals))
+    if residuals[worst] > cutoff:
+        raise ValueError(
+            f"Landmark pair {worst + 1} is {residuals[worst] * 1000:.1f} mm apart after fitting. "
+            f"Limit {cutoff * 1000:g} mm. Check the picks."
+        )
 
     paths = {"source": config.source_path, "target": config.target_path}
     identities = {role: PlyIdentity.capture(path) for role, path in paths.items()}

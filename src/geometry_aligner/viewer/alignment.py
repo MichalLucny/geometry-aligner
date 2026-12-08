@@ -116,6 +116,7 @@ class AlignmentDialog(QDialog):
         self.error_label.setStyleSheet("color: #ffc98f;")
         layout.addWidget(self.error_label)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setAutoDefault(False)
         align = buttons.addButton("Rerun alignment" if previous is not None else "Align",
                                   QDialogButtonBox.ButtonRole.AcceptRole)
         align.setProperty("primary", True)
@@ -155,6 +156,7 @@ class AlignmentDialog(QDialog):
         row = QHBoxLayout()
         field = QLineEdit()
         button = QPushButton("Browse…")
+        button.setAutoDefault(False)
         button.setAccessibleName(f"Browse {label.lower()}")
         row.addWidget(field, 1)
         row.addWidget(button)
