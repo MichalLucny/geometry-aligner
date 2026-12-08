@@ -411,6 +411,12 @@ class ComparisonWindow(QMainWindow):
         self.rerun_button.setEnabled(True)
         self.manual_button.setEnabled({"source", "target"} <= self.before_actors.keys())
         self.stats_panel.roi_controls.setEnabled(bool(self.before_actors.get("target")))
+        configuration = outcome.run.report.get("configuration")
+        size = configuration.get("voxel_size_m") if isinstance(configuration, dict) else None
+        default_size = size if type(size) in (float, int) and isfinite(size) and size > 0 else (
+            RegistrationConfig.voxel_size_m
+        )
+        self.stats_panel.set_run_voxel_default(default_size)
         metrics = outcome.run.report["after"] or outcome.run.report["before"]
         self._calculate_statistics(cutoff_m=metrics["cutoff_m"] if metrics else .045)
 
@@ -422,12 +428,7 @@ class ComparisonWindow(QMainWindow):
         message = "Calculating ROI statistics…" if self._roi is not None else "Calculating comparison statistics…"
         shared_voxel_m = None
         if self.stats_panel.shared_voxels.isChecked():
-            configuration = self._preview.run.report.get("configuration")
-            size = configuration.get("voxel_size_m") if isinstance(configuration, dict) else None
-            default_size = size if type(size) in (float, int) and isfinite(size) and size > 0 else (
-                RegistrationConfig.voxel_size_m
-            )
-            shared_voxel_m = self.stats_panel.voxel_size.value() / 1000 or default_size
+            shared_voxel_m = self.stats_panel.voxel_size_m
             message = "Calculating shared-voxel statistics…"
         elif any(self._discarded_actors):
             self._display_shared_voxels(None)

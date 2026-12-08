@@ -135,6 +135,50 @@ def test_shared_voxel_checkbox_recalculates_metrics_and_keeps_fscore_cutoff(save
     assert panel.cutoff.value() == 20.
 
 
+def test_voxel_size_steps_from_the_saved_run_default(saved_pair, window):
+    accepted, unverified = saved_pair
+    report_path = unverified / "report.json"
+    report = read_result(unverified).report
+    report["configuration"] = {"voxel_size_m": .0275}
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    panel = window.stats_panel
+    window.open_run(accepted)
+    _wait_for(lambda: window.displayed_result_dir == accepted)
+    panel.shared_voxels.click()
+    assert panel.voxel_default_label.text() == "Run default 15 mm"
+    assert panel.voxel_size.value() == 15.
+    panel.voxel_size.stepUp()
+    assert panel.voxel_size.value() == 16.5
+    panel.voxel_size.stepDown()
+    panel.voxel_size.stepDown()
+    assert panel.voxel_size.value() == 13.5
+    _wait_for(lambda: "13.5 mm grid" in panel.status.text())
+    panel.use_voxel_default.click()
+    assert panel.voxel_size.value() == 15.
+
+    window.open_run(unverified)
+    _wait_for(lambda: window.displayed_result_dir == unverified)
+    assert panel.voxel_default_label.text() == "Run default 27.5 mm"
+    assert panel.voxel_size.value() == 27.5
+    panel.voxel_size.stepUp()
+    assert panel.voxel_size.value() == 30.25
+
+    window.open_run(accepted)
+    _wait_for(lambda: window.displayed_result_dir == accepted)
+    assert panel.voxel_default_label.text() == "Run default 15 mm"
+    assert panel.voxel_size.value() == 30.25
+    panel.voxel_size.stepDown()
+    assert panel.voxel_size.value() == 28.75
+
+    panel.voxel_size.setValue(27.5)
+    window.open_run(unverified)
+    _wait_for(lambda: window.displayed_result_dir == unverified)
+    assert panel.voxel_size.value() == 27.5
+    window.open_run(accepted)
+    _wait_for(lambda: window.displayed_result_dir == accepted)
+    assert panel.voxel_size.value() == 27.5
+
+
 def test_voxel_controls_and_discarded_display_share_the_metric_selection(saved_pair, window):
     run = read_result(saved_pair[0])
     xyz = [[.1, -.2, .3], [.1, .8, .3], [-1.947, -.2, .3]]

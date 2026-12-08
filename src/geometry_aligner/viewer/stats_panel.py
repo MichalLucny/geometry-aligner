@@ -1,10 +1,11 @@
 """Before-and-after comparison statistics for the desktop viewer."""
 
-from PySide6.QtCore import QLocale, Qt, Slot
+from PySide6.QtCore import QLocale, QSignalBlocker, Qt, Slot
 from PySide6.QtWidgets import (
-    QCheckBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QSpinBox, QVBoxLayout, QWidget,
+    QCheckBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
+from ..registration import RegistrationConfig
 from .roi_controls import RoiControls
 from .statistics import ComparisonStatistics
 
@@ -58,11 +59,10 @@ class ComparisonStatsPanel(QFrame):
         self.voxel_size = QDoubleSpinBox()
         self.voxel_size.setLocale(QLocale.c())
         self.voxel_size.setDecimals(3)
-        self.voxel_size.setRange(0., 1e9)
-        self.voxel_size.setSpecialValueText("Run default")
+        self.voxel_size.setRange(.001, 1e9)
         self.voxel_size.setSuffix(" mm")
         self.voxel_size.setKeyboardTracking(False)
-        self.voxel_size.setToolTip("Run default uses the saved working voxel size.")
+        self.voxel_size.setToolTip("The arrows change voxel size by 10% of the run default.")
         voxel_label.setBuddy(self.voxel_size)
         voxel_layout.addWidget(voxel_label, 0, 0)
         voxel_layout.addWidget(self.voxel_size, 1, 0)
@@ -75,9 +75,19 @@ class ComparisonStatsPanel(QFrame):
         neighbor_label.setBuddy(self.neighbor_cells)
         voxel_layout.addWidget(neighbor_label, 0, 1)
         voxel_layout.addWidget(self.neighbor_cells, 1, 1)
+        self.voxel_default_label = QLabel()
+        self.voxel_default_label.setProperty("muted", True)
+        self.voxel_default_label.setWordWrap(True)
+        voxel_layout.addWidget(self.voxel_default_label, 2, 0)
+        self.use_voxel_default = QPushButton("Use default")
+        self.use_voxel_default.clicked.connect(self._restore_voxel_default)
+        voxel_layout.addWidget(self.use_voxel_default, 2, 1)
+        self._using_run_default = True
+        self.voxel_size.valueChanged.connect(self._mark_voxel_size_edited)
+        self.set_run_voxel_default(RegistrationConfig.voxel_size_m)
         self.show_discarded = QCheckBox("Show discarded points")
         self.show_discarded.setToolTip("Draw excluded preview points in muted colors.")
-        voxel_layout.addWidget(self.show_discarded, 2, 0, 1, 2)
+        voxel_layout.addWidget(self.show_discarded, 3, 0, 1, 2)
         layout.addWidget(voxel_controls)
         self.roi_controls = RoiControls()
         layout.addWidget(self.roi_controls)
@@ -124,6 +134,30 @@ class ComparisonStatsPanel(QFrame):
         layout.addStretch()
         self.cutoff.valueChanged.connect(self._update_fscore)
         self.reset()
+
+    def set_run_voxel_default(self, size_m: float) -> None:
+        self._run_default_m = size_m
+        size_mm = size_m * 1000
+        self._run_default_mm = min(
+            self.voxel_size.maximum(), max(self.voxel_size.minimum(), round(size_mm, 3)),
+        )
+        self.voxel_default_label.setText(f"Run default {size_mm:g} mm")
+        self.voxel_size.setSingleStep(max(self.voxel_size.minimum(), round(self._run_default_mm / 10, 3)))
+        if self._using_run_default:
+            with QSignalBlocker(self.voxel_size):
+                self.voxel_size.setValue(self._run_default_mm)
+
+    def _mark_voxel_size_edited(self) -> None:
+        self._using_run_default = False
+
+    def _restore_voxel_default(self) -> None:
+        self.voxel_size.setValue(self._run_default_mm)
+        self._using_run_default = True
+
+    @property
+    def voxel_size_m(self) -> float:
+        size_mm = self.voxel_size.value()
+        return self._run_default_m if size_mm == self._run_default_mm else size_mm / 1000
 
     def reset(
         self, message: str = "Open a result to compare the source and reference.",
