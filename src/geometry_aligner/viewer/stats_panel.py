@@ -1,7 +1,7 @@
 """Before-and-after comparison statistics for the desktop viewer."""
 
 from PySide6.QtCore import QLocale, Qt, Slot
-from PySide6.QtWidgets import QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout
+from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout
 
 from .roi_controls import RoiControls
 from .statistics import ComparisonStatistics
@@ -42,6 +42,11 @@ class ComparisonStatsPanel(QFrame):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self.shared_voxels = QCheckBox("Shared occupied voxels")
+        self.shared_voxels.setToolTip(
+            "Score points in cells that both scans occupy, allowing one neighboring cell.",
+        )
+        layout.addWidget(self.shared_voxels)
         self.roi_controls = RoiControls()
         layout.addWidget(self.roi_controls)
 
@@ -103,6 +108,15 @@ class ComparisonStatsPanel(QFrame):
     def show_statistics(self, stats: ComparisonStatistics, *, roi_active: bool = False) -> None:
         self._stats = stats
         summary = []
+        coverage = stats.shared_coverage
+        if coverage is not None:
+            pose = " · before pose" if stats.after_source_count is None else ""
+            summary.append(f"Shared voxels · {coverage.voxel_size_m * 1000:g} mm grid{pose}")
+            source = "—" if coverage.source_fraction is None else f"{coverage.source_fraction:.1%}"
+            reference = "—" if coverage.target_fraction is None else f"{coverage.target_fraction:.1%}"
+            summary.append(f"Retained   Source {source} · Reference {reference}")
+            if not (coverage.source_fraction and coverage.target_fraction):
+                summary.append("No shared occupied voxels.")
         if roi_active:
             summary.append(f"3D ROI · {stats.target_count:,} reference points")
             source_counts = f"Source points   {stats.source_count:,} before"

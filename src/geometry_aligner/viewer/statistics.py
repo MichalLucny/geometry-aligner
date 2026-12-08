@@ -94,6 +94,13 @@ class PoseStatistics:
 
 
 @dataclass(frozen=True)
+class SharedVoxelCoverage:
+    voxel_size_m: float
+    source_fraction: float | None
+    target_fraction: float | None
+
+
+@dataclass(frozen=True)
 class ComparisonStatistics:
     source_count: int
     target_count: int
@@ -102,6 +109,7 @@ class ComparisonStatistics:
     after: PoseStatistics | None
     after_source_count: int | None
     after_neighbors: int | None
+    shared_coverage: SharedVoxelCoverage | None = None
 
 
 def _sample_rows(count: int, limit: int) -> slice | np.ndarray:
@@ -110,13 +118,51 @@ def _sample_rows(count: int, limit: int) -> slice | np.ndarray:
     return np.linspace(0, count - 1, num=limit, dtype=np.intp)
 
 
-def _sample(xyz_m: np.ndarray, limit: int, roi: MetricROI | None) -> cKDTree:
-    if roi is None:
-        rows = _sample_rows(len(xyz_m), limit)
-    else:
-        inside = roi.rows(xyz_m)
-        rows = inside[_sample_rows(len(inside), limit)]
-    return cKDTree(xyz_m[rows])
+def _shared_voxel_masks(
+    source: np.ndarray, target: np.ndarray, voxel_size_m: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    if not np.isfinite(voxel_size_m) or voxel_size_m <= 0:
+        raise ValueError("Shared voxel size must be positive and finite.")
+    with np.errstate(over="raise", invalid="raise"):
+        source_cells, source_inverse = np.unique(np.floor(source / voxel_size_m), axis=0, return_inverse=True)
+        target_cells, target_inverse = np.unique(np.floor(target / voxel_size_m), axis=0, return_inverse=True)
+
+    def supported(cells, other_cells, inverse):
+        # Integer cell coordinates and Chebyshev distance include all 26 adjacent cells.
+        distance, _ = cKDTree(other_cells).query(cells, p=np.inf, distance_upper_bound=1.5)
+        return np.isfinite(distance[inverse])
+
+    return (supported(source_cells, target_cells, source_inverse),
+            supported(target_cells, source_cells, target_inverse))
+
+
+def _comparison_points(
+    preview: ComparisonPreview, roi: MetricROI | None, shared_voxel_m: float | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, SharedVoxelCoverage | None]:
+    source, target = preview.source.xyz_m, preview.target.xyz_m
+    aligned = preview.aligned_source.xyz_m if preview.aligned_source is not None else None
+    if roi is not None:
+        target = target[roi.rows(target)]
+    coverage = None
+    if shared_voxel_m is not None:
+        # Anchor overlap in the aligned pose and carry the selected source identities back.
+        anchor = aligned if aligned is not None else source
+        scope = roi.rows(anchor) if roi is not None else slice(None)
+        anchor = anchor[scope]
+        source_mask, target_mask = _shared_voxel_masks(anchor, target, shared_voxel_m)
+        coverage = SharedVoxelCoverage(
+            shared_voxel_m,
+            float(source_mask.mean()) if source_mask.size else None,
+            float(target_mask.mean()) if target_mask.size else None,
+        )
+        source, target = source[scope][source_mask], target[target_mask]
+        if aligned is not None:
+            aligned = anchor[source_mask]
+    elif roi is not None and aligned is not None:
+        aligned = aligned[roi.rows(aligned)]
+    if roi is not None and (shared_voxel_m is None or aligned is not None):
+        source = source[roi.rows(source)]
+    return source, target, aligned, coverage
 
 
 def _pointssim_geometry(tree: cKDTree, k: int) -> np.ndarray | None:
@@ -168,12 +214,14 @@ def _compare_pose(
 
 def compare_preview(
     preview: ComparisonPreview, *, max_points: int = MAX_STATS_POINTS, roi: MetricROI | None = None,
+    shared_voxel_m: float | None = None,
 ) -> ComparisonStatistics:
     """Compare bounded samples, selecting points in the fixed scene box for each pose."""
     if max_points < 1:
         raise ValueError("max_points must be positive")
-    source = _sample(preview.source.xyz_m, max_points, roi)
-    target = _sample(preview.target.xyz_m, max_points, roi)
+    source_xyz, target_xyz, aligned_xyz, coverage = _comparison_points(preview, roi, shared_voxel_m)
+    source = cKDTree(source_xyz[_sample_rows(len(source_xyz), max_points)])
+    target = cKDTree(target_xyz[_sample_rows(len(target_xyz), max_points)])
     k = min(POINTSSIM_NEIGHBORS, source.n, target.n)
     after_count = after_k = None
     before = after = None
@@ -182,8 +230,8 @@ def compare_preview(
         target_features = _pointssim_geometry(target, k)
         if k:
             before = _compare_pose(source, target, source_features, target_features)
-        if preview.aligned_source is not None:
-            aligned = _sample(preview.aligned_source.xyz_m, max_points, roi)
+        if aligned_xyz is not None:
+            aligned = cKDTree(aligned_xyz[_sample_rows(len(aligned_xyz), max_points)])
             after_count = aligned.n
             after_k = min(POINTSSIM_NEIGHBORS, after_count, target.n)
             if after_k:
@@ -193,4 +241,4 @@ def compare_preview(
                 if after_k != k:
                     target_features = _pointssim_geometry(target, after_k)
                 after = _compare_pose(aligned, target, source_features, target_features)
-    return ComparisonStatistics(source.n, target.n, k, before, after, after_count, after_k)
+    return ComparisonStatistics(source.n, target.n, k, before, after, after_count, after_k, coverage)

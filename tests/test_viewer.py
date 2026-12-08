@@ -118,6 +118,23 @@ def test_metric_roi_applies_in_reference_frame_and_can_be_cleared(saved_pair, wi
     assert panel.cutoff.value() == 20.
 
 
+def test_shared_voxel_checkbox_recalculates_metrics_and_keeps_fscore_cutoff(saved_pair, window):
+    window.open_run(saved_pair[0])
+    panel = window.stats_panel
+    _wait_for(lambda: panel.values["fscore", "after"].text() == "100.0%")
+    panel.cutoff.setValue(20.)
+    assert not panel.shared_voxels.isChecked()
+    panel.shared_voxels.click()
+    _wait_for(lambda: "Source 100.0% · Reference 100.0%" in panel.status.text())
+    assert "15 mm" in panel.status.text()
+    assert panel.values["fscore", "before"].text() == "0.0%"
+    assert panel.cutoff.value() == 20.
+    panel.shared_voxels.click()
+    _wait_for(lambda: panel.cutoff.isEnabled())
+    assert "Shared voxels" not in panel.status.text()
+    assert panel.cutoff.value() == 20.
+
+
 def test_metric_roi_rotation_changes_the_sample_and_the_outline(saved_pair, window):
     window.open_run(saved_pair[0])
     panel = window.stats_panel

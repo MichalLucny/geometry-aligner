@@ -154,6 +154,8 @@ The [one-page metrics guide](docs/point-cloud-metrics.pdf) explains each statist
 
 The right panel compares the first scan (source) with the second (reference) before and after alignment. It samples up to 50,000 points per cloud from the viewer preview. With no ROI, the same source vertices are used in both poses. Distance values describe the samples and are displayed in millimeters.
 
+Tick **Shared occupied voxels** to score shared coverage. The viewer keeps points whose grid cell or any of its 26 neighbors is occupied by the other cloud. The grid uses the saved working voxel size and the aligned pose when available. It selects shared points before the metric sampling cap and shows the percentage retained from each preview cloud. The same selected source vertices carry back to the before pose. With a 3D ROI active, shared coverage is found inside the box and each pose is evaluated inside that box. The F-score cutoff remains a separate setting.
+
 Click **Set 3D ROI…** to limit the statistics to a box. Drag a face to rotate the box, or drag a handle to move or resize it. You can also enter the unrotated XYZ bounds in meters and the angles in degrees. The angles rotate about the box center around the reference axes in X, Y, Z order. Click **Apply ROI** to evaluate the selected volume.
 
 The box selects points separately from the before and after poses. All metrics, including nearest-neighbor searches and PointSSIM neighborhoods, use points inside the box. The panel shows the counts for each pose and indicates when either cloud has no points in the box. **Clear ROI** returns to the full preview. The ROI applies to the viewer statistics for the open run.

@@ -1,6 +1,7 @@
 """Qt alignment controls and linked VTK comparison viewports."""
 
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import sys
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
 import pyvista as pv
 from pyvistaqt import QtInteractor
 
+from ..registration import RegistrationConfig
 from ..results import SavedRun, read_result
 from .alignment import AlignmentDialog, AlignmentRequest
 from .model import CloudSample, ComparisonPreview, ScanPreviewError, load_preview
@@ -68,16 +70,19 @@ class _StatisticsSignals(QObject):
 
 
 class _CalculateStatistics(QRunnable):
-    def __init__(self, request: int, preview: ComparisonPreview, roi: MetricROI | None):
+    def __init__(
+        self, request: int, preview: ComparisonPreview, roi: MetricROI | None, shared_voxel_m: float | None,
+    ):
         super().__init__()
         self.request = request
         self.preview = preview
         self.roi = roi
+        self.shared_voxel_m = shared_voxel_m
         self.signals = _StatisticsSignals()
 
     def run(self) -> None:
         try:
-            result = compare_preview(self.preview, roi=self.roi)
+            result = compare_preview(self.preview, roi=self.roi, shared_voxel_m=self.shared_voxel_m)
         except (ValueError, FloatingPointError, MemoryError) as error:
             result = error
         self.signals.finished.emit(self.request, result)
@@ -197,6 +202,7 @@ class ComparisonWindow(QMainWindow):
         viewports = QVBoxLayout()
         review.addLayout(viewports, 1)
         self.stats_panel = ComparisonStatsPanel()
+        self.stats_panel.shared_voxels.toggled.connect(lambda _: self._calculate_statistics())
         controls = self.stats_panel.roi_controls
         controls.edit_requested.connect(self._edit_roi)
         controls.draft_changed.connect(self._place_roi_widget)
@@ -392,8 +398,16 @@ class ComparisonWindow(QMainWindow):
         self._request += 1
         self.load_pool.clear()
         message = "Calculating ROI statistics…" if self._roi is not None else "Calculating comparison statistics…"
+        shared_voxel_m = None
+        if self.stats_panel.shared_voxels.isChecked():
+            configuration = self._preview.run.report.get("configuration")
+            size = configuration.get("voxel_size_m") if isinstance(configuration, dict) else None
+            shared_voxel_m = size if type(size) in (float, int) and isfinite(size) and size > 0 else (
+                RegistrationConfig.voxel_size_m
+            )
+            message = "Calculating shared-voxel statistics…"
         self.stats_panel.reset(message, cutoff_m=cutoff_m)
-        worker = _CalculateStatistics(self._request, self._preview, self._roi)
+        worker = _CalculateStatistics(self._request, self._preview, self._roi, shared_voxel_m)
         worker.signals.finished.connect(self._finish_statistics, Qt.ConnectionType.QueuedConnection)
         self.load_pool.start(worker)
 

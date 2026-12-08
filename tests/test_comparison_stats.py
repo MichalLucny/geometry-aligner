@@ -70,6 +70,45 @@ def test_empty_cloud_has_no_stats():
     assert result.after is None
 
 
+def test_shared_voxels_drop_one_sided_coverage_and_keep_the_same_points_in_both_poses():
+    from geometry_aligner.viewer.statistics import compare_preview
+
+    source = _cloud([-30., -10., -8., 92.])
+    aligned = _cloud([-20., 0., 2., 102.])
+    target = _cloud([-.1, 2.9, 20.])
+    preview = ComparisonPreview(None, source, target, aligned)
+    stats = compare_preview(preview, shared_voxel_m=1.)
+    assert (stats.source_count, stats.after_source_count, stats.target_count) == (2, 2, 2)
+    assert stats.shared_coverage.source_fraction == .5
+    assert stats.shared_coverage.target_fraction == pytest.approx(2 / 3)
+    assert stats.before.c2c_mean_m == pytest.approx(8.9)
+    assert stats.after.c2c_mean_m == pytest.approx(.5)
+    assert stats.after.fscore(.2) == pytest.approx((.5, .5, .5))
+    limited = compare_preview(preview, shared_voxel_m=1., max_points=1)
+    assert limited.after.c2c_mean_m == pytest.approx(.1)
+    assert limited.shared_coverage == stats.shared_coverage
+
+
+def test_shared_voxels_apply_roi_and_use_before_when_no_pose_is_available():
+    from geometry_aligner.viewer.statistics import MetricROI, compare_preview
+
+    source = _cloud([.1, .2, 1.2])
+    target = _cloud([.3, 5.2, 6.1])
+    preview = ComparisonPreview(None, source, target, None)
+    roi = MetricROI((0., 1., -.1, .1, -.1, .1))
+    stats = compare_preview(preview, roi=roi, shared_voxel_m=1.)
+    assert (stats.source_count, stats.target_count) == (2, 1)
+    assert stats.shared_coverage.source_fraction == 1.
+    assert stats.after is None
+    empty_roi = MetricROI((.11, 1., -.1, .1, -.1, .1))
+    no_overlap = compare_preview(
+        ComparisonPreview(None, _cloud([.01]), target, None), roi=empty_roi, shared_voxel_m=1.,
+    )
+    assert no_overlap.before is None
+    assert no_overlap.shared_coverage.source_fraction is None
+    assert no_overlap.shared_coverage.target_fraction == 0.
+
+
 def test_roi_crops_each_pose_before_sampling_and_excludes_outside_neighbors():
     from geometry_aligner.viewer.statistics import MetricROI, compare_preview
 
